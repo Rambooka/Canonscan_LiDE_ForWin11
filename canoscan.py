@@ -801,7 +801,8 @@ def save_pages(pages, path):
 # ------------------------------------------------------ image helpers ----
 
 ADJ_DEFAULT = {"brightness": 0, "contrast": 0, "saturation": 0, "sharpen": 0,
-               "angle": 0.0, "auto": False, "threshold": BW_THRESHOLD}
+               "angle": 0.0, "auto": False, "invert": False,
+               "threshold": BW_THRESHOLD}
 
 
 def _bg_model(im):
@@ -1014,6 +1015,8 @@ def apply_adjust(img, adj, bw=False):
     if img.mode not in ("L", "RGB"):
         img = img.convert("L" if img.mode == "1" else "RGB")
     img = rotate_fine(img, adj.get("angle", 0))
+    if adj.get("invert"):                  # negative colours
+        img = ImageOps.invert(img)
     if adj.get("auto"):
         img = ImageOps.autocontrast(img, cutoff=(0.5, 0.5), preserve_tone=True)
     v = adj.get("brightness", 0)
@@ -1064,6 +1067,11 @@ def main():
                     help="level pages that were laid down crooked")
     ap.add_argument("--pages", type=int, default=1,
                     help="number of pages (prompts between pages)")
+    ap.add_argument("--stitch", action="store_true",
+                    help="join the pages, overlapping scans of one large "
+                         "original, into a single picture (use with --pages)")
+    ap.add_argument("--negative", action="store_true",
+                    help="invert the colours")
     ap.add_argument("--list", action="store_true", help="list scanners")
     ap.add_argument("--demo", action="store_true",
                     help="use a simulated scanner")
@@ -1097,9 +1105,12 @@ def main():
         area = (0, 0) + PAPER[a.paper]
     mode = {"color": "Color", "gray": "Gray", "lineart": "Lineart"}[a.mode]
     backend = demo_scan if a.demo else scan
-    if (a.split or a.autocrop or a.straighten) and mode == "Lineart":
-        ap.error("--split, --autocrop and --straighten need --mode color "
-                 "or gray")
+    if (a.split or a.autocrop or a.straighten or a.stitch) \
+            and mode == "Lineart":
+        ap.error("--split, --autocrop, --straighten and --stitch need "
+                 "--mode color or gray")
+    if a.stitch and a.pages < 2:
+        ap.error("--stitch needs --pages 2 or more: one scan per part")
     model = DEFAULT_MODEL if a.demo and a.scanner == "auto" \
         else pick_scanner(a.scanner)
     pages = []
@@ -1116,6 +1127,17 @@ def main():
                 img = rotate_fine(img, deskew_angle(img))
             items = [crop_to_content(img) if a.autocrop else img]
         pages.extend((item, a.dpi) for item in items)
+    if a.stitch:
+        import stitch
+        try:
+            print("stitching...")
+            pages = [(stitch.stitch([p for p, _ in pages], report=print),
+                      a.dpi)]
+        except stitch.StitchError as e:
+            raise ScanError(str(e))
+    if a.negative:
+        pages = [(ImageOps.invert(p.convert("L" if p.mode == "1" else p.mode)),
+                  d) for p, d in pages]
     for f in save_pages(pages, a.out):
         print("saved", f)
 

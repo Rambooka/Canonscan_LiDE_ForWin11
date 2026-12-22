@@ -112,8 +112,8 @@ class ScannerApp:
         except tk.TclError:
             pass
         root.geometry(self.cfg.get("geometry") or
-                      f"{round(1120 * px)}x{round(940 * px)}")
-        root.minsize(round(960 * px), round(866 * px))
+                      f"{round(1120 * px)}x{round(980 * px)}")
+        root.minsize(round(960 * px), round(902 * px))
         root.configure(bg=BG)
         self._style()
         self._build()
@@ -301,6 +301,8 @@ class ScannerApp:
         button_row(pages, (("Read text", self.read_text),
                            ("E-mail", self.mail_pages),
                            ("Open", self.open_page)), pady=(6, 0))
+        button_row(pages, (("Stitch pages into one", self.stitch_pages),),
+                   pady=(6, 0))
 
         nb = ttk.Notebook(side)
         nb.pack(fill="both", expand=True, pady=(8, 0))
@@ -400,7 +402,12 @@ class ScannerApp:
         self.auto_cb = ttk.Checkbutton(
             adj_tab, text="Auto tone (stretch levels)", variable=self.auto_v,
             style="Side.TCheckbutton", command=self._on_auto)
-        self.auto_cb.pack(anchor="w", pady=(6, 8))
+        self.auto_cb.pack(anchor="w", pady=(6, 0))
+        self.invert_v = tk.BooleanVar(value=False)
+        self.invert_cb = ttk.Checkbutton(
+            adj_tab, text="Negative (invert colours)", variable=self.invert_v,
+            style="Side.TCheckbutton", command=self._on_invert)
+        self.invert_cb.pack(anchor="w", pady=(2, 8))
         button_row(adj_tab, (("Straighten", self.straighten_page),
                              ("Crop to item", self.crop_page)))
         button_row(adj_tab, (("\u21ba Left", lambda: self.rotate_page(90)),
@@ -1099,6 +1106,8 @@ class ScannerApp:
             sc.state(["!disabled"] if usable else ["disabled"])
         self.auto_v.set(bool(adj["auto"]))
         self.auto_cb.state(["!disabled"] if page else ["disabled"])
+        self.invert_v.set(bool(adj.get("invert")))
+        self.invert_cb.state(["!disabled"] if page else ["disabled"])
         self.adj_hint.set(
             f"Adjusting page {self.current + 1}. The scan itself is kept, so "
             "every change can be undone with Reset." if page else
@@ -1121,6 +1130,12 @@ class ScannerApp:
         page = self._page()
         if page:
             page.adj["auto"] = bool(self.auto_v.get())
+            self._page_changed(page)
+
+    def _on_invert(self):
+        page = self._page()
+        if page:
+            page.adj["invert"] = bool(self.invert_v.get())
             self._page_changed(page)
 
     def _page_changed(self, page, pixels=False):
@@ -1258,6 +1273,56 @@ class ScannerApp:
                 "Clear all", f"Remove all {len(self.pages)} scanned pages?"):
             self.pages.clear()
             self._after_page_list_change()
+
+    def stitch_pages(self):
+        """Join all pages (overlapping scans of one large original) into one."""
+        n = len(self.pages)
+        if n < 2:
+            messagebox.showinfo(
+                "Stitch pages",
+                "Stitching joins several scans of something bigger than the "
+                "glass into one picture.\n\n"
+                "Scan the original in parts, moving it between scans so that "
+                "each part overlaps the one before by a few centimetres. "
+                "Then press this button.")
+            return
+        if len({p.dpi for p in self.pages}) > 1:
+            messagebox.showerror(
+                "Stitch pages", "The pages were scanned at different "
+                "resolutions. Scan all parts at the same resolution.")
+            return
+        if not messagebox.askokcancel(
+                "Stitch pages",
+                f"Join all {n} pages into one picture?\n\n"
+                "Each page has to overlap another by a few centimetres. "
+                f"The {n} pages are replaced by the result; their "
+                "adjustments are not carried over."):
+            return
+        try:
+            import stitch
+        except ImportError as e:           # numpy is not installed
+            messagebox.showerror(
+                "Stitch pages", f"Stitching needs the numpy package ({e}).\n\n"
+                "Run setup.bat, or: pip install numpy")
+            return
+        parts = [p.img for p in self.pages]
+        dpi, bw = self.pages[0].dpi, all(p.bw for p in self.pages)
+        notes = []
+
+        def job(progress):
+            return stitch.stitch(parts, progress, notes.append)
+
+        def done(img):
+            for note in notes:
+                cs._log("stitch " + note)
+            self.pages[:] = [Page(img, dpi, bw)]
+            self.current = 0
+            self.view = "page"
+            self._after_page_list_change()
+            self.status.set(f"Stitched {n} pages into one picture of "
+                            f"{img.width} x {img.height} px.")
+        self._work(f"Stitching {n} pages...", job, done,
+                   failed="Stitching failed")
 
     def save(self):
         if not self.pages:

@@ -3,6 +3,7 @@ Log/
 sane/home/
 sane/tmp/
 __pycache__/
+.venv/
 *.pyc
 .claude/
 

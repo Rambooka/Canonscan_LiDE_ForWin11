@@ -26,7 +26,10 @@ There is no kernel driver. The stack is:
 | --- | --- |
 | `canoscan.py` | Scanner wrapper (`scan`), image helpers, saving, CLI (`main`) |
 | `canoscan_gui.py` | The window (`ScannerApp`, `Page`) |
-| `CanoScan.pyw` | Double-click launcher (no console window) |
+| `CanoScan.pyw` | Double-click launcher (no console window), with the system's Python |
+| `CanoScan.bat` | The same, but with the `.venv` environment when `setup.bat` has made one |
+| `requirements.txt`, `setup.bat` | The Python packages the app needs (Pillow, numpy), and a script that creates `.venv` and installs them |
+| `stitch.py` | Joins overlapping scans of a large original into one picture (the **Stitch pages into one** button, `--stitch`) |
 | `scanner_models.py` | The list of supported scanners: USB id, name, SANE backend |
 | `scan_extras.py` | Read text (Windows' own OCR), new e-mail with the pages attached, open a page in another program |
 | `winusb_setup.py` | Installs Windows' WinUSB driver on the connected scanners (the window's **Install driver** button) |
@@ -77,8 +80,16 @@ on the LiDE 70: Stop during 300, 600 and 1200 dpi scans (the scan ends
 within a few seconds and the next scan works), gray and black & white
 scans, odd-sized areas, the live picture, and a first-time WinUSB install.
 
-Not yet re-checked: the LiDE 20 with the three-driver `scanimage.exe` (it
-was unplugged while the LiDE 70 was added), and Stop on the LiDE 20.
+LiDE 20, re-checked the same day with the three-driver `scanimage.exe`:
+whole glass in colour, two passes at each of its seven resolutions:
+**14 of 14** (49 s at 75 dpi, 103 s at 300 dpi, 158 s at 600 dpi, 287 s at
+1200 dpi, the same times as before the rebuild). Also checked: the live
+picture (its last frame equals the finished scan), Stop mid-scan and during
+warm-up (ends within 5 s, next scan works), gray and black & white scans,
+odd-sized areas.
+
+Not tried on either scanner: E-mail and Open were only run with stand-ins,
+so that no mail or picture window popped up during the tests.
 
 "Not tried" means: the model is in SANE's supported list, its driver is
 compiled into our `scanimage.exe`, and the app handles it through the same
@@ -101,6 +112,8 @@ driver** button does every connected supported scanner in one go).
 ## Running
 
 ```powershell
+.\setup.bat                        # once: make .venv and install Pillow and numpy into it
+.\CanoScan.bat                     # the window, using .venv if it exists
 python canoscan.py                 # GUI
 python canoscan.py --demo          # GUI with a simulated scanner (no hardware)
 python canoscan.py --find          # supported scanners plugged in now, and whether they have a driver
@@ -109,12 +122,15 @@ python canoscan.py --scanner lide70 --out scan.png   # name the scanner (default
 python canoscan.py --out scan.pdf --dpi 300 --mode color --area 0,0,210,297
 python canoscan.py --out photos.png --split --straighten   # one file per item on the glass, levelled
 python canoscan.py --out page.pdf --autocrop               # crop to what lies on the glass
+python canoscan.py --out poster.png --pages 4 --stitch     # a large original scanned in 4 overlapping parts
+python canoscan.py --out neg.png --negative                # inverted colours
 python canoscan.py --debug ...     # also write a full driver trace per scan to Log/
 python winusb_setup.py --check     # which driver the scanner has now, and what would be installed
 python winusb_setup.py --install   # install WinUSB for the scanner (asks for administrator rights)
 ```
 
-Needs Python 3 with Pillow. Tkinter ships with Python.
+Needs Python 3 with Pillow, and numpy for stitching (`requirements.txt`).
+Tkinter ships with Python.
 
 ## Things to know before changing code
 
@@ -190,6 +206,22 @@ Needs Python 3 with Pillow. Tkinter ships with Python.
   `canoscan.log` gets an "expected ... from the spool file" line. For those
   drivers the spool file is also the progress: `scanimage`'s own percentage
   only runs while the finished picture is handed over.
+- **Stitching** (`stitch.py`) places each part on the picture so far in
+  three steps: a coarse search over every quarter turn and every degree from
+  -5 to +5 using phase correlation on small copies, a finer search over the
+  angle at a larger size, and a last position fix at full size. Candidates
+  are scored by how well the fine detail agrees where the two overlap; a
+  score under `MIN_SCORE` is refused, so scans that do not overlap give an
+  error instead of a wrong picture. Pixels are blended by their distance
+  from their own scan's edge. Parts must have the same dpi. Tested on real
+  300 dpi scans cut into two and four overlapping parts that were turned by
+  up to 2.3 degrees, upside down and a quarter turn: the angles came back
+  exact and the joins are not visible. Not tested with a real original
+  moved by hand between scans.
+- **Negative** is a per-page adjustment (`adj["invert"]`), applied first in
+  `apply_adjust()`, so it is undone by Reset like the others. It inverts
+  the colours; it does not remove the orange mask of colour film negatives
+  (these scanners cannot scan film anyway).
 - **The icon** is set in `ScannerApp.__init__` (`iconbitmap`); `run()` also
   gives the process its own AppUserModelID, otherwise the taskbar shows
   Python's icon and groups the window with other Python programs.

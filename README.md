@@ -18,20 +18,24 @@ and N1220U) use the same drivers and are in the scanner list, untried.
   a Stop button
 - Several pages into one PDF, or PNG / JPEG / TIFF
 - Split several photos on the glass into separate pages, straighten, crop,
-  rotate, brightness / contrast
+  rotate, brightness / contrast, negative colours
+- Stitch several overlapping scans of a poster or large photo into one
+  picture
 - Read text (Windows' own OCR), print, e-mail, open in another program
 - A Find button that picks the connected scanner, and an Install driver
   button that puts WinUSB on it
 
 ## Getting started
 
-1. Install [Python 3](https://www.python.org/downloads/) and Pillow:
-   `pip install pillow`
-2. Plug the scanner into a USB port on the back of the PC.
-3. Double-click `CanoScan.pyw` (or run `python canoscan.py`).
-4. Press **Install driver** once and approve the Windows prompt. This has to
+1. Install [Python 3](https://www.python.org/downloads/).
+2. Double-click `setup.bat`. It creates a `.venv` folder here and installs
+   the two packages the app needs (Pillow and numpy) into it. Or install
+   them yourself: `pip install -r requirements.txt`.
+3. Plug the scanner into a USB port on the back of the PC.
+4. Double-click `CanoScan.bat` (or run `python canoscan.py`).
+5. Press **Install driver** once and approve the Windows prompt. This has to
    be repeated if the scanner is moved to another USB port.
-5. Press **Preview**, pick the area, press **Scan**.
+6. Press **Preview**, pick the area, press **Scan**.
 
 `python canoscan.py --demo` opens the window with a simulated scanner.
 `python canoscan.py --help` lists the command-line options.

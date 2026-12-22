@@ -1,0 +1,4 @@
+# Everything the app needs besides Python 3 itself (Tkinter ships with Python).
+# Install with setup.bat, or: pip install -r requirements.txt
+Pillow>=10.1
+numpy>=1.26
