@@ -47,7 +47,7 @@ for dpi in dpis:
         print(f"{name}: scanning...", flush=True)
         t0 = time.time()
         try:
-            img = cs.scan(a.mode, dpi, area, model=model)
+            img = cs.scan(a.mode, dpi, area, model=model, wait_home=True)
         except cs.ScanError as e:
             result = "FAILED: " + str(e).splitlines()[0]
         else:

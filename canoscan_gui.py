@@ -100,6 +100,8 @@ class ScannerApp:
         self._live = None              # (area mm, picture, fraction) of the
         self._live_photo = None        # scan that is running
         self._live_due = False
+        self._park_loop = False        # the returning scan bar is being drawn
+        self._waiting_home = False     # a scan is waiting for that bar
         px = root.winfo_fpixels("1i") / 96.0   # HiDPI factor
         self.ruler = round(26 * px)
         self.pad = round(18 * px)
@@ -565,8 +567,13 @@ class ScannerApp:
         self.live_item = c.create_image(0, 0, anchor="nw")
         c.tag_lower(self.live_item, self.rect_item)
         self.live_line = c.create_line(0, 0, 0, 0, fill=ACCENT, width=2)
+        self.park_line = c.create_line(0, 0, 0, 0, fill="#f59e0b", width=2,
+                                       dash=(6, 4))
+        self.park_tag = c.create_text(0, 0, anchor="se", fill="#f59e0b",
+                                      font=("Segoe UI", 8), text="")
         self._draw_selection()
         self._draw_live()
+        self._show_parking()
 
     # ---- the scan, as it comes in ----
     def _on_live(self, area, picture, fraction):
@@ -575,6 +582,43 @@ class ScannerApp:
         if not self._live_due:
             self._live_due = True
             self.root.after(0, self._draw_live)
+
+    def _show_parking(self):
+        """Draw the scan bar on its way home after a scan, until it is there.
+        Its place is an estimate (cs.parking_bar)."""
+        if not cs.parking():
+            return
+        if self._park_loop:
+            self._park_tick(again=False)   # redraw now, the loop goes on
+        else:
+            self._park_loop = True
+            self._park_tick()
+
+    def _park_tick(self, again=True):
+        bar = cs.parking_bar()
+        idle = not self.busy or self._waiting_home
+        if self._glass_ready():
+            c = self.canvas
+            if bar:
+                y = self.oy + min(self.bh, round(bar[0] * self.scale))
+                c.coords(self.park_line, self.ox, y, self.ox + self.bw, y)
+                c.coords(self.park_tag, self.ox + self.bw - 4, y - 3)
+                c.itemconfigure(self.park_tag,
+                                text="\u25b2 scan bar returning home")
+            else:
+                c.coords(self.park_line, 0, 0, 0, 0)
+                c.itemconfigure(self.park_tag, text="")
+        if bar and idle:               # the idle progress bar counts down too
+            total = bar[1] / max(1e-6, bar[0]) * cs._park.get("bottom", 0)
+            self.prog["value"] = 100 * bar[1] / max(total, 0.5)
+        if not again:
+            return
+        if bar is None:
+            self._park_loop = False
+            if idle:
+                self.prog["value"] = 0
+            return
+        self.root.after(80, self._park_tick)
 
     def _draw_live(self):
         self._live_due = False
@@ -958,6 +1002,16 @@ class ScannerApp:
             if not clock["on"]:
                 return
             now = time.time()
+            if cs.parking() and not clock["pct"]:
+                # the last scan's bar is still driving home; ours starts then
+                clock["t0"] = now
+                self._waiting_home = True
+                self.status.set(
+                    "Stopping..." if cancel.is_set() else
+                    "Waiting for the scan bar to get back home...")
+                self.root.after(300, tick)
+                return
+            self._waiting_home = False
             spent, pct, first = now - clock["t0"], clock["pct"], clock["first"]
             # Once image data flows, its rate says how long is left. Before
             # that (warm-up, calibration, or a driver that delivers the whole
@@ -992,7 +1046,9 @@ class ScannerApp:
             self.stop_btn.configure(state="disabled")
             self._lock(False)
             self.prog["value"] = 0
+            self._waiting_home = False
             self._draw_live()              # takes the live picture away
+            self._show_parking()           # the bar may still be driving home
             if isinstance(err, cs.ScanCancelled):
                 self.status.set("Scan stopped.")
             elif err is not None:

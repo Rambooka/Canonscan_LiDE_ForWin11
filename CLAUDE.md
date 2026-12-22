@@ -83,7 +83,8 @@ scans, odd-sized areas, the live picture, and a first-time WinUSB install.
 LiDE 20, re-checked the same day with the three-driver `scanimage.exe`:
 whole glass in colour, two passes at each of its seven resolutions:
 **14 of 14** (49 s at 75 dpi, 103 s at 300 dpi, 158 s at 600 dpi, 287 s at
-1200 dpi, the same times as before the rebuild). Also checked: the live
+1200 dpi, the same times as before the rebuild; these are whole cycles
+including the bar's return, the picture itself is ready about 17 s sooner). Also checked: the live
 picture (its last frame equals the finished scan), Stop mid-scan and during
 warm-up (ends within 5 s, next scan works), gray and black & white scans,
 odd-sized areas.
@@ -222,6 +223,24 @@ Tkinter ships with Python.
   `apply_adjust()`, so it is undone by Reset like the others. It inverts
   the colours; it does not remove the orange mask of colour film negatives
   (these scanners cannot scan film anyway).
+- **`scan()` returns before the scan bar is home.** As soon as the last
+  line of the picture is in `scanimage`'s output file, `scan()` loads it and
+  returns; `scanimage` goes on driving the bar home (up to 17 s on the
+  LiDE 20) under its reader thread, which then deletes the temp file and
+  logs "scan bar home Ns after the picture". `parking()` is true meanwhile.
+  The next `scan()`, `read_caps()` or `list_devices()` waits for it
+  (`_wait_home`), and that thread is not a daemon, so Python does not exit
+  (and `scanimage` is not cut off) before the bar is home. The window is
+  usable during the return; a scan started then shows "Waiting for the scan
+  bar to get back home...". `wait_home=True` gives the old behaviour
+  (`tests/scan_all_dpi.py` uses it, so its times are whole cycles). A driver
+  error seen before the picture is complete still fails the scan; one that
+  comes during the return is only logged. Spooling drivers (LiDE 70) are not
+  affected: their `scanimage` exits right after the picture.
+- **The orange line on the glass after a scan** is the returning scan bar.
+  The scanner does not report where the bar is: `parking_bar()` works it
+  out from where the scan ended and how long the way home took after
+  earlier scans (`"<model>|home"` in `timings.json`, 18 mm/s to start with).
 - **The icon** is set in `ScannerApp.__init__` (`iconbitmap`); `run()` also
   gives the process its own AppUserModelID, otherwise the taskbar shows
   Python's icon and groups the window with other Python programs.

@@ -193,6 +193,7 @@ def read_caps(model) -> bool:
     if not driver_installed():
         return False
     LOG_DIR.mkdir(exist_ok=True)
+    _wait_home()               # the scanner is busy until then
     r = subprocess.run([str(SCANIMAGE), "-d", model.backend, "-A"], env=_env(),
                        capture_output=True, text=True, cwd=str(LOG_DIR),
                        creationflags=NO_WINDOW, timeout=180)
@@ -231,12 +232,14 @@ def read_caps(model) -> bool:
 
 
 # How long whole-glass colour scans took on the real scanners, in seconds:
-# {model: {dpi: (total, time before the first data arrived)}}. Used for the
+# {model: {dpi: (seconds until the picture is complete, seconds before the
+# first data arrived)}}, whole glass. The LiDE 20's scan bar then needs up to
+# 17 s more to get home, which scan() no longer waits for. Used for the
 # time-left display until the scanner's own history (timings.json) has the
 # setting.
 SEED_TIMES = {
-    "lide20": {75: (49, 36), 100: (62, 40), 150: (62, 40), 200: (78, 40),
-               300: (103, 40), 600: (158, 40), 1200: (287, 40)},
+    "lide20": {75: (32, 14), 100: (45, 14), 150: (45, 14), 200: (60, 14),
+               300: (86, 14), 600: (141, 14), 1200: (270, 14)},
     "lide70": {75: (14, 2), 150: (21, 5), 300: (41, 13), 600: (42, 5),
                1200: (513, 10)},
 }
@@ -409,11 +412,90 @@ def _open_shared(path):
     return os.fdopen(msvcrt.open_osfhandle(h, os.O_RDONLY), "rb", buffering=0)
 
 
-def _follow(view, proc, pnm, spool_size, started, on_rows):
+_PNM_HEAD = re.compile(rb"P([56])\s+(?:#[^\n]*\n\s*)*(\d+)\s+(\d+)\s+(\d+)\s")
+_parking = []      # threads of scans whose scan bar is still on its way home
+
+
+def parking():
+    """True while the scan bar is still driving home from a scan whose
+    picture was already handed over (see scan(), wait_home)."""
+    _parking[:] = [t for t in _parking if t.is_alive()]
+    return bool(_parking)
+
+
+HOME_SPEED = 18.0  # mm/s the LiDE 20's scan bar drives home at, until measured
+_park = {}         # the scan bar now driving home: bottom (mm), since, expect
+
+
+def _home_time(model, bottom):
+    """Seconds the scan bar should need to get home from `bottom` mm down
+    the glass, from how long it took after earlier scans."""
+    obs = _times().get(f"{model.key}|home") or []
+    speeds = sorted(b / s for b, s in obs if s > 0.5)
+    speed = speeds[len(speeds) // 2] if speeds else HOME_SPEED
+    return max(1.0, bottom / speed)
+
+
+def _remember_home(model, bottom, seconds):
+    data = _times()
+    key = f"{model.key}|home"
+    data[key] = (data.get(key, []) + [[round(bottom, 1),
+                                       round(seconds, 1)]])[-6:]
+    try:
+        TIMES_FILE.write_text(json.dumps(data), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def parking_bar():
+    """Where the returning scan bar probably is: (mm from the top of the
+    glass, seconds left), or None when it is home. The scanner does not
+    report this; it is worked out from where the scan ended and how long
+    the way home took before."""
+    if not parking() or not _park:
+        return None
+    gone = time.time() - _park["since"]
+    left = max(0.0, 1 - gone / _park["expect"])
+    return _park["bottom"] * left, _park["expect"] * left
+
+
+def _wait_home(cancel=None):
+    """Block until no earlier scan is still parking."""
+    if parking():
+        _log("waiting for the scan bar to get home from the last scan")
+    while parking():
+        if cancel is not None and cancel.is_set():
+            raise ScanCancelled("The scan was stopped.")
+        time.sleep(0.1)
+
+
+def _watch_size(proc, pnm, complete):
+    """Set `complete` once scanimage's output file holds the whole picture."""
+    need = None
+    while proc.poll() is None:
+        try:
+            if need is None:
+                with open(pnm, "rb") as f:
+                    m = _PNM_HEAD.match(f.read(512))
+                if m:
+                    if m.group(4) != b"255":
+                        return
+                    need = m.end() + int(m.group(2)) * int(m.group(3)) * (
+                        3 if m.group(1) == b"6" else 1)
+            elif os.path.getsize(pnm) >= need:
+                complete.set()
+                return
+        except OSError:
+            pass
+        time.sleep(0.1)
+
+
+def _follow(view, proc, pnm, spool_size, started, on_rows, complete=None):
     """Feed `view` from the file the picture is growing in, until scanimage
     exits: its own output file `pnm`, or the driver's spool file when
     `spool_size` = (width, height, channels) is given.
-    `on_rows(fraction)` is called as rows arrive."""
+    `on_rows(fraction)` is called as rows arrive; `complete` is set when the
+    last row is in."""
     f, head = None, b""
     try:
         while True:
@@ -432,8 +514,7 @@ def _follow(view, proc, pnm, spool_size, started, on_rows):
                 data = f.read(4 << 20) or b""
             if data and not view.height:       # still in the PNM header
                 head += data
-                m = re.match(rb"P([56])\s+(?:#[^\n]*\n\s*)*(\d+)\s+(\d+)\s+"
-                             rb"(\d+)\s", head)
+                m = _PNM_HEAD.match(head)
                 if not m:
                     if len(head) > 4096:
                         return                  # not a picture we can follow
@@ -448,6 +529,8 @@ def _follow(view, proc, pnm, spool_size, started, on_rows):
                 view.feed(data)
                 if on_rows:
                     on_rows(view.fraction)
+                if complete is not None and view.rows >= view.height:
+                    complete.set()
             if ended and not data:
                 return
             if not data:
@@ -462,6 +545,7 @@ def _follow(view, proc, pnm, spool_size, started, on_rows):
 def list_devices() -> str:
     if not driver_installed():
         raise ScanError(f"Scanner driver not found: {SCANIMAGE}")
+    _wait_home()
     r = subprocess.run([str(SCANIMAGE), "-L"], env=_env(), capture_output=True,
                        text=True, creationflags=NO_WINDOW, timeout=60)
     return (r.stdout + r.stderr).strip()
@@ -531,7 +615,7 @@ def _scan_area(area, dpi, channels, bed=(BED_W, BED_H)):
 
 
 def scan(mode="Color", dpi=300, area=None, progress=None,
-         model=None, cancel=None, live=None) -> Image.Image:
+         model=None, cancel=None, live=None, wait_home=False) -> Image.Image:
     """Scan `area` = (left, top, width, height) in mm; returns a PIL image.
 
     `model` is the Scanner to use; None takes the one that is plugged in.
@@ -539,7 +623,12 @@ def scan(mode="Color", dpi=300, area=None, progress=None,
     raises ScanCancelled.
     `live(picture, fraction)` is called a few times a second, on this
     thread's helper, with a small picture of the part scanned so far and how
-    much of the area that is (0..1)."""
+    much of the area that is (0..1).
+    The picture is returned as soon as its last line has arrived, while the
+    scan bar is still driving home (on the LiDE 20 that takes up to 17 s);
+    scanimage finishes that in the background, the next scan waits for it
+    (see parking()), and Python does not exit before it is done.
+    wait_home=True returns only when the scanner is ready again."""
     if not driver_installed():
         raise ScanError(f"Scanner driver not found:\n{SCANIMAGE}")
     model = model or pick_scanner()
@@ -564,7 +653,8 @@ def scan(mode="Color", dpi=300, area=None, progress=None,
     (l, t, w, h), crop = _scan_area(area or (0, 0) + model.bed, dpi,
                                     3 if sane_mode == "Color" else 1,
                                     model.bed)
-    fd, tmp = tempfile.mkstemp(suffix=".pnm")
+    _wait_home(cancel)
+    fd, tmp = tempfile.mkstemp(prefix="canoscan-", suffix=".pnm")
     os.close(fd)
     # "-d plustek" = the first scanner that driver finds. The full device
     # name would go stale: its USB address changes when the scanner re-attaches.
@@ -603,27 +693,53 @@ def scan(mode="Color", dpi=300, area=None, progress=None,
         if progress:
             progress(100.0 * fraction)
 
+    def cleanup():
+        if driver_log:
+            driver_log.close()
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+
+    class Run:                # one scanimage process and what it said
+        pass
+
     def run_once():
+        run = Run()
+        run.log, run.errors = [], 0
+        run.complete = threading.Event()   # the whole picture is in tmp
+        run.ended = threading.Event()      # scanimage has exited
+        run.lock = threading.Lock()
+        run.detached = False               # scan() has returned already
         with open(tmp, "wb") as out:
             # cwd=Log: anything the driver dumps lands there, not in the root
             proc = subprocess.Popen(cmd, env=env, stdout=out, cwd=str(LOG_DIR),
                                     stderr=subprocess.PIPE,
                                     creationflags=NO_WINDOW)
-            if cancel is not None:
-                def watch():
-                    while proc.poll() is None:
-                        if cancel.wait(0.2):
+        run.proc = proc
+        if cancel is not None:
+            def watch():
+                while proc.poll() is None:
+                    if cancel.wait(0.2):
+                        if not run.detached:
                             _log("stop requested")
                             _interrupt(proc)
-                            return
-                threading.Thread(target=watch, daemon=True).start()
-            follower = None
-            if spool or live:
-                follower = threading.Thread(target=_follow, daemon=True, args=(
-                    _Live(live, crop), proc, tmp, spool, time.time(),
-                    rows_arrived if spool else None))
-                follower.start()
-            log, errors, buf = [], 0, b""
+                        return
+            threading.Thread(target=watch, daemon=True).start()
+        follower = None
+        if spool or live:
+            follower = threading.Thread(target=_follow, daemon=True, args=(
+                _Live(live, crop), proc, tmp, spool, time.time(),
+                rows_arrived if spool else None,
+                None if spool else run.complete))
+        elif not wait_home:
+            follower = threading.Thread(target=_watch_size, daemon=True,
+                                        args=(proc, tmp, run.complete))
+        if follower:
+            follower.start()
+
+        def drain():          # reads what scanimage says until it exits
+            buf = b""
             while True:
                 chunk = proc.stderr.read(64)
                 if not chunk:
@@ -635,8 +751,8 @@ def scan(mode="Color", dpi=300, area=None, progress=None,
                     text = line.decode("utf-8", "replace").strip()
                     m = re.match(r"Progress:\s*([\d.]+)%", text)
                     if m:
-                        if spool:      # the picture being handed over, fast
-                            continue
+                        if spool or run.detached:
+                            continue   # spool: the picture handed over, fast
                         if not lead:
                             lead.append(time.time() - started)
                         if progress:
@@ -645,25 +761,54 @@ def scan(mode="Color", dpi=300, area=None, progress=None,
                         if driver_log:
                             driver_log.write(text + "\n")
                         if any(e in text for e in model.errors):
-                            errors += 1
+                            run.errors += 1
                         if not text.startswith("["):   # skip debug trace
-                            log.append(text)
+                            run.log.append(text)
             proc.wait()
             if follower:
                 follower.join(10)
-        return proc, log, errors
+            with run.lock:
+                run.ended.set()
+                detached = run.detached
+            if detached:      # nobody is waiting for us: tidy up here
+                cleanup()
+                took_home = time.time() - run.done_at
+                note = f"scan bar home {took_home:.0f}s after the picture"
+                if run.errors or proc.returncode:
+                    note += (f", with {run.errors} driver errors and exit "
+                             f"{proc.returncode} on the way")
+                else:
+                    _remember_home(model, t + h, took_home)
+                _log(note)
 
+        # Not a daemon thread: Python stays alive until the scan bar is home.
+        # Ending scanimage early would leave the bar out on the glass.
+        run.thread = threading.Thread(target=drain)
+        run.thread.start()
+        while not run.ended.wait(0.1):
+            if run.complete.is_set() and not wait_home and not run.errors \
+                    and not (cancel is not None and cancel.is_set()):
+                run.done_at = time.time()  # the bar turns round about now
+                time.sleep(0.4)            # room for a late driver error
+                if not run.errors:
+                    break                  # picture is in: do not wait
+        return run
+
+    run = None
     try:
         # The scanner drops off the USB bus for a moment after a failed scan
         # (and sometimes after a good one), so the next scan may find no
         # device at first. Wait it out.
         for attempt in range(REATTACH_TRIES):
-            proc, log, errors = run_once()
-            if cancel is not None and cancel.is_set():
+            run = run_once()
+            proc, log, errors = run.proc, run.log, run.errors
+            early = not run.ended.is_set()   # the scan bar is still out
+            if cancel is not None and cancel.is_set() and not early:
                 _log("scan stopped on request")
                 raise ScanCancelled("The scan was stopped.")
-            if not any("no SANE devices found" in t or "open of device" in t
-                       for t in log):
+            if early or not any(
+                    "no SANE devices found" in t or "open of device" in t
+                    for t in log):
                 break
             _log(f"scanner not on USB yet, retrying ({attempt + 1})")
             del lead[:]
@@ -677,7 +822,7 @@ def scan(mode="Color", dpi=300, area=None, progress=None,
             _log(f"scan FAILED after {took:.0f}s: scanner lost during the "
                  f"scan ({errors} driver errors, exit {proc.returncode})")
             raise ScanError(LOST_USB)
-        if proc.returncode != 0 or os.path.getsize(tmp) == 0:
+        if not early and (proc.returncode != 0 or os.path.getsize(tmp) == 0):
             msg = ("\n".join(log[-8:]) or
                    f"scanimage failed (exit {proc.returncode})")
             _log(f"scan FAILED after {took:.0f}s "
@@ -685,8 +830,11 @@ def scan(mode="Color", dpi=300, area=None, progress=None,
             raise ScanError(msg)
         _remember_time(model, sane_mode, dpi, h, took,
                        lead[0] if lead else took)
-        img = Image.open(tmp)
-        img.load()                      # reads everything, closes the file
+        # Open it ourselves: given a file name, Pillow memory-maps gray
+        # pictures, and the temp file could then never be deleted.
+        with open(tmp, "rb") as f:
+            img = Image.open(f)
+            img.load()                  # reads everything into memory
         if spool and img.size != spool[:2]:
             _log(f"note: expected {spool[0]}x{spool[1]} px from the spool "
                  f"file, the scan is {img.width}x{img.height}")
@@ -697,15 +845,24 @@ def scan(mode="Color", dpi=300, area=None, progress=None,
                 lambda v: 255 if v >= BW_THRESHOLD else 0, "1")
         _log(f"scan ok in {took:.0f}s (first data after "
              f"{lead[0] if lead else took:.0f}s): "
-             f"{img.width}x{img.height} {img.mode}")
+             f"{img.width}x{img.height} {img.mode}"
+             + (", scan bar still on its way home" if early else ""))
         return img
     finally:
-        if driver_log:
-            driver_log.close()
-        try:
-            os.remove(tmp)
-        except OSError:
-            pass
+        # If scanimage is still running (the bar driving home, or an error
+        # on the way here), its reader thread tidies up when it exits.
+        handed = False
+        if run is not None:
+            with run.lock:
+                if not run.ended.is_set():
+                    run.detached = handed = True
+                    since = getattr(run, "done_at", time.time())
+                    run.done_at = since
+                    _park.update(bottom=t + h, since=since,
+                                 expect=_home_time(model, t + h))
+                    _parking.append(run.thread)
+        if not handed:
+            cleanup()
 
 
 def demo_scan(mode="Color", dpi=300, area=None, progress=None,
