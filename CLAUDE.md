@@ -1,0 +1,366 @@
+# CanoScan LiDE scanners on Windows 11
+
+A scanning app for old Canon CanoScan LiDE flatbeds that Canon never shipped a
+64-bit Windows driver for. It was written for the LiDE 20 (USB `04A9:220D`),
+then extended to the LiDE 70 (`04A9:2225`) and to the rest of the LiDE family
+that SANE has drivers for (see [Supported scanners](#supported-scanners)).
+
+## How it works
+
+There is no kernel driver. The stack is:
+
+1. **WinUSB** (built into Windows) is bound to the scanner, so user-mode
+   programs can talk to it. This is needed once per scanner and USB port; see
+   [Installing the WinUSB driver](#installing-the-winusb-driver).
+2. **SANE backends** (the open-source scanner drivers; `plustek` for the
+   LiDE 20's LM983x chip, `canon_lide70` for the LiDE 70, and so on) are
+   compiled for Windows with Cygwin, as one `scanimage.exe` with the backends
+   and libusb linked in statically. libusb reaches the scanner through WinUSB.
+3. **`canoscan.py`** runs `scanimage.exe`, reads the PNM it produces, and
+   saves PDF, PNG, JPEG or TIFF with Pillow. It is also the CLI.
+   **`canoscan_gui.py`** is the Tkinter window on top of it.
+
+## Layout
+
+| Path | What it is |
+| --- | --- |
+| `canoscan.py` | Scanner wrapper (`scan`), image helpers, saving, CLI (`main`) |
+| `canoscan_gui.py` | The window (`ScannerApp`, `Page`) |
+| `CanoScan.pyw` | Double-click launcher (no console window) |
+| `scanner_models.py` | The list of supported scanners: USB id, name, SANE backend |
+| `scan_extras.py` | Read text (Windows' own OCR), new e-mail with the pages attached, open a page in another program |
+| `winusb_setup.py` | Installs Windows' WinUSB driver on the connected scanners (the window's **Install driver** button) |
+| `sane/bin/` | `scanimage.exe`, `cygwin1.dll`, the C++ runtime DLLs the `genesys` backend needs, and Cygwin's `kill.exe` (the Stop button) |
+| `sane/etc/sane.d/` | SANE config (`dll.conf` and one `.conf` per backend) |
+| `sane/home/` | `HOME` for `scanimage` (plustek's files), the window's `settings.json`, `caps.json` (what untried scanners' drivers reported) and `timings.json` (how long scans took, for the time-left display) |
+| `sane/tmp/` | `/tmp` for `scanimage`: the `canon_lide70` backend spools each scan there |
+| `Log/` | `canoscan.log` (one line per scan), driver traces, driver dumps |
+| `Log/usb-investigation/` | Traces kept from the USB dropout hunt (see below) |
+| `Log/selftest/` | Thumbnails written by `tests/scan_all_dpi.py` |
+| `tests/scan_all_dpi.py` | Scans the whole glass at every dpi through `scan()` and prints a summary |
+| `docs/images/` | Screenshots used in this file |
+| `assets/` | The app icon (`canoscan.ico`, `canoscan.png`) and `make_icon.py`, which draws it |
+| `README.md`, `sane/README.md` | Short introduction for GitHub; versions, licences and sources of the bundled driver files |
+| `_build/` | Private Cygwin install, downloads, and SANE build tree. Not in git, except `build.sh` and `patches/` |
+| `_build/patches/` | The two small fixes the build makes to SANE's LiDE 70 driver |
+
+## Supported scanners
+
+The window has a scanner drop-down and a **Find** button next to it. Find
+asks Windows which supported scanner is plugged in and switches to it (it
+also runs once when the window opens). The drop-down lists every model in
+`scanner_models.py`, for choosing by hand.
+
+| Scanner | SANE backend | State |
+| --- | --- | --- |
+| LiDE 20 (also N670U, N676U) | `plustek` | **Tested here** |
+| LiDE 70 | `canon_lide70` | **Tested here** |
+| LiDE 25, LiDE 30 (N1240U), N650U/N656U, N1220U | `plustek` | Not tried |
+| LiDE 600 / 600F (no film unit) | `canon_lide70` | Not tried |
+| LiDE 35/40/50, 60, 80, 90, 100, 110, 120, 200, 210, 220, 700F | `genesys` | Not tried |
+
+LiDE 70, whole glass in colour, three passes at each resolution through
+`tests/scan_all_dpi.py --scanner lide70` (December 2026, with the two driver
+fixes in `_build/patches/`): **15 of 15**.
+
+| Resolution | Picture | Time per scan |
+| --- | --- | --- |
+| 75 dpi | 637 x 876 | 14 to 18 s |
+| 150 dpi | 1275 x 1753 | 21 s |
+| 300 dpi | 2551 x 3507 | 41 s |
+| 600 dpi | 5102 x 7015 | 42 s |
+| 1200 dpi | 10204 x 14031 | 513 s (8.5 minutes) |
+
+Before the timing fix, 600 dpi took 170 s and whole-glass 1200 dpi failed
+every time after about 30 s (areas up to 100 mm wide worked). Also checked
+on the LiDE 70: Stop during 300, 600 and 1200 dpi scans (the scan ends
+within a few seconds and the next scan works), gray and black & white
+scans, odd-sized areas, the live picture, and a first-time WinUSB install.
+
+Not yet re-checked: the LiDE 20 with the three-driver `scanimage.exe` (it
+was unplugged while the LiDE 70 was added), and Stop on the LiDE 20.
+
+"Not tried" means: the model is in SANE's supported list, its driver is
+compiled into our `scanimage.exe`, and the app handles it through the same
+code as the tested ones, but nobody has plugged one in. The first time such a
+scanner is found, the app asks its driver for the glass size and resolutions.
+Expect to have to add its "scanner was lost" messages (`Scanner.errors`) and
+maybe a quirk or two.
+
+Left out: the LiDE 300 and 400. Their backend (`pixma`) needs libjpeg, which
+the private Cygwin does not have, and Canon still ships Windows drivers for
+them.
+
+To add a model: add a row to `scanner_models.py` (the USB product id is in
+SANE's `doc/descriptions/<backend>.desc`), and if it needs a backend that is
+not built yet, add that to `BACKENDS` in `build.sh` and rebuild.
+
+Each scanner needs the WinUSB driver once per USB port (the **Install
+driver** button does every connected supported scanner in one go).
+
+## Running
+
+```powershell
+python canoscan.py                 # GUI
+python canoscan.py --demo          # GUI with a simulated scanner (no hardware)
+python canoscan.py --find          # supported scanners plugged in now, and whether they have a driver
+python canoscan.py --list          # list scanners SANE can see
+python canoscan.py --scanner lide70 --out scan.png   # name the scanner (default: the one plugged in)
+python canoscan.py --out scan.pdf --dpi 300 --mode color --area 0,0,210,297
+python canoscan.py --out photos.png --split --straighten   # one file per item on the glass, levelled
+python canoscan.py --out page.pdf --autocrop               # crop to what lies on the glass
+python canoscan.py --debug ...     # also write a full driver trace per scan to Log/
+python winusb_setup.py --check     # which driver the scanner has now, and what would be installed
+python winusb_setup.py --install   # install WinUSB for the scanner (asks for administrator rights)
+```
+
+Needs Python 3 with Pillow. Tkinter ships with Python.
+
+## Things to know before changing code
+
+- **Scan area is in millimetres**, as `(left, top, width, height)`, measured
+  from the glass's origin corner. The glass size belongs to the scanner model
+  (`Scanner.bed`: 215 x 297 mm on the LiDE 20, 216 x 297 on the LiDE 70);
+  `BED_W`/`BED_H` are only the default.
+- **A scanner model is a `Scanner` object** in `canoscan.MODELS`, built from
+  `scanner_models.py`: name, USB id, SANE backend, glass size, resolutions,
+  and the driver messages that mean the scanner was lost. `scan(..., model=)`
+  takes one; with `None` it uses the scanner that is plugged in
+  (`pick_scanner()`). The window keeps the chosen one in `self.model`.
+- **Finding scanners asks Windows, not SANE** (`find_scanners()`, through
+  `winusb_setup.scanners()`): it is instant and also sees a scanner that has
+  no WinUSB driver yet, which SANE cannot.
+- **For models nobody tried here, glass size and resolutions come from the
+  driver** (`read_caps()` parses `scanimage -A`) and are remembered in
+  `sane/home/caps.json`. Resolutions above 1200 dpi are not offered: a full
+  page at 2400 dpi is 1.7 GB in memory.
+- **`SANE_CONFIG_DIR` must be a Cygwin path** (`/cygdrive/d/...`). SANE splits
+  that variable on `:`, so a `D:\...` path breaks. `cygpath()` in
+  `canoscan.py` does the conversion.
+- **SANE device names look like `plustek:libusb:BBB:DDD`.** The numbers
+  change whenever the scanner re-attaches, so the app passes only the backend
+  (`-d plustek`, `-d canon_lide70`), which means "the first scanner this
+  driver finds". Two scanners that share a backend cannot be told apart.
+- **Scans are slow to start.** Each `scanimage` run warms up and calibrates
+  first: a 75 dpi full-bed preview takes about 50 seconds, a small area
+  20 to 40.
+- **Keep the project root clean.** Everything the app or driver writes goes
+  to `Log/`: `scanimage` runs with `Log/` as its working directory because
+  the driver drops calibration dumps there at high debug levels.
+- **A scan that loses the scanner still exits with 0.** The driver pads the
+  rest of the image with black. `scan()` therefore runs the driver at debug
+  level 1 and treats its error lines (`Scanner.errors`) as a failed scan. Do
+  not remove that check. Models nobody tried here have no such list yet.
+- **Black & white is a gray scan plus a threshold** (in `scan()` for the CLI,
+  per page with a slider in the window). The scanner's own 1-bit mode was
+  the least reliable mode on this PC.
+- **Tiny scans are enlarged and cropped** (`_scan_area`): the driver waits
+  for the scanner to buffer a couple of kB before reading, so a scan smaller
+  than that never starts.
+- **In the window, a page keeps its untouched scan** (`Page.img`) plus a
+  dict of adjustments (`Page.adj`); `Page.render()` applies them for the
+  screen and for saving. Only rotate, flip and crop change `Page.img`.
+- **Auto-select and Split need a uniform background** (lid closed, or lid
+  open in a dark room). `_bg_model()` takes the background colour from the
+  most uniform edge of the image.
+- **Use `--demo` to test GUI changes.** `demo_scan()` has the same signature
+  as `scan()` and needs no scanner or driver.
+- **Preview is always a full-bed 75 dpi colour scan.** `detect_content()`
+  (the Auto-select button) assumes that.
+- **Never kill `scanimage.exe` mid-scan.** On the LiDE 20 it leaves the
+  carriage parked mid-bed with the lamp on. On the LiDE 70 it is worse: a
+  1200 dpi scan ended by force left the scanner's controller stuck (every
+  later scan failed with USB write timeouts) until the cable was replugged.
+- **Stop sends one SIGINT** (`_interrupt()`, with Cygwin's `kill.exe -INT
+  -W <pid>`) and then waits for `scanimage` to exit by itself, however long
+  that takes. `scanimage` calls the driver's `sane_cancel()` on the first
+  SIGINT and quits on the spot on a second one, so never send two.
+- **Time left** (`_work(timed=True)` in the window): once image data flows,
+  its rate gives the remaining time. Before that (warm-up, calibration, or
+  the LiDE 70's driver, which delivers the whole scan at the end) it comes
+  from earlier scans: `estimate_time()` reads `sane/home/timings.json`,
+  which `scan()` updates after every scan, and falls back to `SEED_TIMES`.
+- **The scan shows on the glass while it runs.** `scan(live=...)` gets a
+  small picture of the part scanned so far a few times a second (`_Live`
+  builds it, `_follow()` reads the rows). The rows come from the file
+  `scanimage` is writing, or, for a driver in `SPOOLING`, from the driver's
+  own spool file in `sane/tmp`. That file is raw rows without a header, so
+  `_spool_size()` repeats the driver's arithmetic for the picture's width
+  and height; if it is ever wrong the live picture is sheared and
+  `canoscan.log` gets an "expected ... from the spool file" line. For those
+  drivers the spool file is also the progress: `scanimage`'s own percentage
+  only runs while the finished picture is handed over.
+- **The icon** is set in `ScannerApp.__init__` (`iconbitmap`); `run()` also
+  gives the process its own AppUserModelID, otherwise the taskbar shows
+  Python's icon and groups the window with other Python programs.
+- **Windows timers are coarse.** A `usleep(1 ms)` in driver code sleeps about
+  15.6 ms on Windows. That broke the LiDE 70 at 1200 dpi (see
+  `_build/patches/`). Suspect it whenever a driver is slower here than on
+  Linux.
+- The compiled SANE code is GPL-2.0-or-later. Keep that in mind if the
+  `sane/` folder is ever redistributed.
+
+## Rebuilding the driver
+
+The build lives in `_build/` and never touches the rest of the system (Cygwin
+is installed with `--no-admin` and `--no-write-registry`).
+
+- `_build/` is not in the git repository (it is about 1 GB). To rebuild from
+  a fresh clone: install Cygwin into `_build/cygwin` with the packages
+  below, put the two source archives into `_build/dl/`, and correct the
+  project path at the top of `build.sh` and in the command below if the
+  project is not in `D:\Projects\CanoScan LiDE 20`.
+- `_build/dl/` holds the Cygwin installer, `sane-backends-1.4.0.tar.gz` and
+  `libusb-1.0.27.tar.bz2`. libusb is built unmodified. SANE gets two small
+  fixes to its LiDE 70 driver, applied by `_build/patches/apply.sh`:
+  accurate 1 ms waits (without them a full-width 1200 dpi scan overflows the
+  scanner's buffer and stops after about 15 seconds) and a working cancel
+  (upstream's `sane_cancel()` does nothing, so Stop could not work). SANE
+  1.4.0 is still the latest release (checked December 2026).
+- `_build/cygwin/` is the private Cygwin root. Packages: `gcc-core`,
+  `gcc-g++` (SANE's configure insists on a C++ compiler), `make`,
+  `pkg-config`, `libusb1.0-devel`.
+- `_build/cygwin/home/build/build.sh` builds libusb as a static library,
+  configures SANE with the backends in its `BACKENDS` line, static,
+  preloaded, builds, and
+  copies `scanimage.exe` plus `cygwin1.dll` into `sane/bin`. Add `clean` to
+  rebuild from scratch. Close the app first: a running scan keeps
+  `scanimage.exe` locked.
+
+```powershell
+& "_build\cygwin\bin\bash.exe" --login -c "/bin/bash /home/build/build.sh clean"
+```
+
+Six things in that script matter and should not be dropped:
+
+- **Cleaning `backend/` when the backend list changes:** the list of
+  built-in drivers (`backend/dll-preload.h`) is generated once and `make`
+  does not refresh it, so a new backend would compile but not be linked in.
+
+- **Building libusb 1.0.27 ourselves:** Cygwin only packages libusb 1.0.21
+  (2016). With it, scans stalled for about a second and then failed with
+  pipe errors, and a failed scan hung for another 70 seconds.
+- **Forcing `USE_PTHREAD` in `include/sane/config.h`:** by default SANE on
+  Cygwin reads scan data in a `fork()`ed child, and a child process does not
+  inherit libusb's WinUSB handle, so the reader has to be a thread. SANE's
+  configure refuses thread mode on Cygwin even with `--enable-pthread`
+  (because `pthread_t` is a pointer there), so the script patches the define
+  in after configure.
+- **`-D_GNU_SOURCE` in `CXXFLAGS` and the extra DLLs:** `genesys` is C++11.
+  Without the define it does not compile on Cygwin (`usleep` undeclared), and
+  `scanimage.exe` then needs `cygstdc++-6.dll`, `cyggcc_s-seh-1.dll`,
+  `cygiconv-2.dll` and `cygintl-8.dll` beside it or it exits at once with
+  0xC0000135 and no message.
+- **`-Wno-error=int-conversion` and friends in `CFLAGS`:** `sanei_scsi.c`
+  (unused here, but always compiled) fails on current GCC without them.
+- **Building only `include lib sanei backend frontend`:** a plain top-level
+  `make` also enters `tools/`, which fails on Cygwin.
+
+Routes that were ruled out on this machine:
+
+- **WSL2 + usbipd:** virtualization is disabled in the BIOS, so WSL2 cannot
+  start.
+- **MSYS2's prebuilt `mingw-w64-sane` package:** it is built without the
+  `plustek` backend.
+
+## USB reliability: the port matters
+
+On the first USB port tried, **colour** scans kept knocking the scanner off
+USB: reads failed (Windows error 31), Windows re-enumerated the device, and
+once it came back as "Unknown USB Device (Device Descriptor Request Failed)"
+and had to be replugged. Moving the cable to a different port fixed it.
+
+- **Bad port:** a root port of the *AMD USB 3.10 eXtensible Host Controller*
+  (chipset, `VEN_1022&DEV_43B9`). Gray scans always worked there; colour
+  scans failed where the original was very dark, in the same place on
+  repeated scans.
+- **Good port:** a root port of the *ASMedia USB 3.1 eXtensible Host
+  Controller* (`VEN_1B21&DEV_1343`). The colour scans that had failed passed
+  4 of 4, and `tests/scan_all_dpi.py` completed 14 of 14 whole-glass colour
+  scans (75 to 1200 dpi, two passes each) with the scanner staying on the
+  same device number throughout.
+- Whether the cause is that controller with full-speed (USB 1.1) devices or
+  that one socket's power or wiring is not known. If dropouts come back, try
+  another port first, then another cable or a powered USB 2.0 hub.
+- It was not the read strategy. A patch that read only what the scanner's
+  buffer-fill register (0x01) reported made colour scans fail more often on
+  the bad port and was removed (kept in `_build/attic/` for reference).
+- Whole-glass colour scan times on the good port: 75 dpi 49 s, 150 dpi 62 s,
+  300 dpi 103 s, 600 dpi 158 s, 1200 dpi 287 s.
+- For a trace, run with `--debug`, or run `scanimage` by hand with
+  `SANE_DEBUG_PLUSTEK=30`, `SANE_DEBUG_SANEI_USB=4` and `LIBUSB_DEBUG=4`.
+  Traces from the bad port are in `Log/usb-investigation/`.
+
+## Installing the WinUSB driver
+
+This is needed once per USB port. It needs an administrator account. Nothing
+is downloaded: WinUSB ships with Windows.
+
+Use a USB port on the motherboard (the sockets on the back of the PC), not a
+hub or a front-panel socket: the scanner is powered through the cable. The
+window says so under its title.
+
+### The quick way: the Install driver button
+
+Press **Install driver** in the window (top left, under the USB note), or run
+`python winusb_setup.py --install`. It checks what the scanner uses now, asks
+before changing anything, and Windows then shows its administrator prompt.
+
+`winusb_setup.py` does the same thing as the manual steps below through
+Windows' SetupAPI: it picks the "WinUsb Device" entry of Windows' own
+`C:\Windows\INF\winusb.inf` for the scanner and installs it with
+`DiInstallDevice`. No INF of ours, no certificate and no download are
+involved. The elevated copy writes its result to `Log/winusb-install.json`.
+
+Tested on this PC, both in about 5 seconds and with no restart:
+
+- A first install on a scanner with no driver: the LiDE 70, freshly plugged
+  into the port the LiDE 20 had used (Windows showed it with a failed-install
+  error). SANE found it straight after.
+- A forced reinstall (`--install --force`) on the LiDE 20, which already had
+  the driver. Windows re-attached the scanner (libusb device number went from
+  002:002 to 002:003) and a colour scan worked straight after.
+
+If the button fails, use the manual steps.
+
+### By hand, in Device Manager
+
+> **Moving the cable means doing this again.** The scanner has no serial
+> number, so Windows treats it as a new device on every port it has not seen
+> it on. After plugging it into a different port it shows up under **Other
+> devices** again and the app reports "The scanner was not found" until the
+> driver is installed for that port (button or steps below). (Confirmed on this PC when the
+> scanner was moved from the AMD chipset controller to an ASMedia port.)
+> Going back to a port that was already set up needs nothing.
+
+**1. Open Device Manager and find the scanner.** With no driver it appears
+under **Other devices** as **CanoScan** with a warning icon.
+
+![CanoScan listed under Other devices with a warning icon](docs/images/winusb-1-no-driver.png)
+
+**2. Start the driver wizard.** Right-click **CanoScan** and choose
+**Update driver**, then:
+
+- **Browse my computer for drivers**
+- **Let me pick from a list of available drivers on my computer**
+- pick **Universal Serial Bus devices** and click **Next**
+
+**3. Pick WinUsb Device.** Select **WinUsb Device** in the Manufacturer list
+and **WinUsb Device** in the Model list, then click **Next**. Accept the
+"Update Driver Warning" that says Windows cannot verify compatibility.
+
+![Driver picker with WinUsb Device selected as manufacturer and model](docs/images/winusb-2-pick-winusb-device.png)
+
+**4. Check the result.** The scanner now sits under **Universal Serial Bus
+devices** as **CanoScan**, with no warning icon.
+
+![CanoScan listed under Universal Serial Bus devices](docs/images/winusb-3-installed.png)
+
+To confirm from PowerShell (expect `Status: OK` and `Service: WINUSB`):
+
+```powershell
+Get-PnpDevice -PresentOnly | Where-Object InstanceId -match 'VID_04A9&PID_220D' | Format-List FriendlyName, Status, Service
+```
+
+To undo it, right-click **CanoScan** in Device Manager, choose **Uninstall
+device**, and tick the option to remove the driver.

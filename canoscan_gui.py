@@ -1,0 +1,1413 @@
+"""Tkinter window for the CanoScan LiDE app (see canoscan.py for the driver side).
+
+Two views share the big canvas:
+  * Glass - the scanner bed with the preview and a draggable scan area
+  * Page  - one scanned page, shown with its adjustments applied
+"""
+import json
+import os
+import subprocess
+import tempfile
+import threading
+import time
+import tkinter as tk
+from tkinter import filedialog, messagebox, ttk
+
+from PIL import Image, ImageEnhance, ImageTk
+
+import canoscan as cs
+import scan_extras
+from canoscan import MIN_MM
+
+BG = "#f3f4f6"
+CARD = "#ffffff"
+FG = "#1f2937"
+MUTED = "#6b7280"
+ACCENT = "#2563eb"
+ACCENT_HI = "#1d4ed8"
+STAGE = "#2b2e35"
+HANDLES = ("nw", "n", "ne", "e", "se", "s", "sw", "w")
+CURSORS = {"nw": "size_nw_se", "se": "size_nw_se", "ne": "size_ne_sw",
+           "sw": "size_ne_sw", "n": "size_ns", "s": "size_ns",
+           "e": "size_we", "w": "size_we", "move": "fleur", None: "crosshair"}
+# one-click document types, like the buttons on Canon's Toolbox
+PRESETS = {"Photo": ("Color", "300"), "Document": ("Gray", "200"),
+           "Text": ("Black & white", "300")}
+SLIDERS = (("Brightness", "brightness", -100, 100),
+           ("Contrast", "contrast", -100, 100),
+           ("Saturation", "saturation", -100, 100),
+           ("Sharpen", "sharpen", 0, 100),
+           ("Angle", "angle", -10, 10),
+           ("Threshold", "threshold", 40, 220))
+SAVE_TYPES = [("PDF document (all pages)", "*.pdf"), ("PNG image", "*.png"),
+              ("JPEG image", "*.jpg"), ("TIFF image (all pages)", "*.tif")]
+SETTINGS_FILE = cs.SANE_ROOT / "home" / "settings.json"
+
+
+def _clock(seconds):
+    """75 -> '1:15'."""
+    seconds = int(round(seconds))
+    return f"{seconds // 60}:{seconds % 60:02d}"
+
+
+def _fmt(v):
+    return f"{v:.1f}".rstrip("0").rstrip(".")
+
+
+class Page:
+    """One scanned page: the untouched scan plus its adjustments."""
+
+    def __init__(self, img, dpi, bw=False):
+        self.img, self.dpi, self.bw = img, dpi, bw
+        self.adj = dict(cs.ADJ_DEFAULT)
+        self.thumb = None          # strip thumbnail (PhotoImage)
+        self.stale = True          # thumbnail needs redrawing
+        self.base = None           # (max_side, downscaled original)
+
+    def changed(self, pixels=False):
+        self.stale = True          # keep the old one on screen until then
+        if pixels:
+            self.base = None
+
+    def render(self, max_side=None):
+        img = self.img
+        if max_side and max(img.size) > max_side:
+            if not self.base or self.base[0] != max_side:
+                small = img.copy()
+                small.thumbnail((max_side, max_side))
+                self.base = (max_side, small)
+            img = self.base[1]
+        return cs.apply_adjust(img, self.adj, self.bw)
+
+
+class ScannerApp:
+    def __init__(self, root, demo=False):
+        self.root = root
+        self.demo = demo
+        self.backend = cs.demo_scan if demo else cs.scan
+        self.cfg = self._load_settings()
+        self.model = cs.MODELS.get(self.cfg.get("scanner"), cs.DEFAULT_MODEL)
+        self.preview = None            # full-bed preview image (RGB)
+        self.sel = list(self.cfg.get("sel", [0.0, 0.0, 210.0, 297.0]))
+        self.pages = []                # list of Page
+        self.current = None            # selected page index
+        self.view = "glass"
+        self.busy = False
+        self.drag = None
+        self._syncing = False
+        self._jobs = {}
+        self._photo = None
+        self._live = None              # (area mm, picture, fraction) of the
+        self._live_photo = None        # scan that is running
+        self._live_due = False
+        px = root.winfo_fpixels("1i") / 96.0   # HiDPI factor
+        self.ruler = round(26 * px)
+        self.pad = round(18 * px)
+        self.hs = max(4, round(5 * px))        # handle half-size
+        self.thumb_h = round(84 * px)
+
+        root.title("CanoScan" + ("  (demo)" if demo else ""))
+        try:                           # title bar, taskbar and Alt+Tab
+            root.iconbitmap(default=str(cs.APP_DIR / "assets" / "canoscan.ico"))
+        except tk.TclError:
+            pass
+        root.geometry(self.cfg.get("geometry") or
+                      f"{round(1120 * px)}x{round(940 * px)}")
+        root.minsize(round(960 * px), round(866 * px))
+        root.configure(bg=BG)
+        self._style()
+        self._build()
+        self.set_selection(self.sel, custom=self.cfg.get("paper") == "Custom")
+        self._load_adjust(None)
+        root.protocol("WM_DELETE_WINDOW", self._on_close)
+        root.bind("<F5>", lambda e: self.start_preview())
+        root.bind("<Control-s>", lambda e: self.save())
+        root.bind("<Delete>", self._on_delete_key)
+        if demo:
+            self.status.set("Demo mode: scans are simulated.")
+        elif not cs.driver_installed():
+            self.status.set("Scanner driver is not installed yet.")
+        else:                      # pick the scanner that is plugged in
+            root.after(300, lambda: self.find_scanner(quiet=True))
+
+    @property
+    def bed_w(self):
+        return self.model.bed[0]
+
+    @property
+    def bed_h(self):
+        return self.model.bed[1]
+
+    # ---- settings ----
+    def _load_settings(self):
+        try:
+            return json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+
+    def _save_settings(self):
+        self.cfg.update(scanner=self.model.key,
+                        mode=self.mode_v.get(), dpi=self.dpi_v.get(),
+                        paper=self.preset_v.get(),
+                        sel=[round(v, 1) for v in self.sel],
+                        split=bool(self.split_v.get()),
+                        straighten=bool(self.straighten_v.get()),
+                        geometry=self.root.geometry())
+        try:
+            SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
+            SETTINGS_FILE.write_text(json.dumps(self.cfg, indent=1),
+                                     encoding="utf-8")
+        except OSError:
+            pass
+
+    def _on_close(self):
+        if not self.demo:
+            self._save_settings()
+        self.root.destroy()
+
+    # ---- look ----
+    def _style(self):
+        st = ttk.Style(self.root)
+        st.theme_use("clam")
+        base = ("Segoe UI", 10)
+        st.configure(".", font=base, background=BG, foreground=FG)
+        st.configure("Side.TFrame", background=CARD)
+        st.configure("Side.TLabel", background=CARD, foreground=FG)
+        st.configure("Muted.TLabel", background=CARD, foreground=MUTED,
+                     font=("Segoe UI", 9))
+        st.configure("Title.TLabel", background=CARD, foreground=FG,
+                     font=("Segoe UI Semibold", 15))
+        st.configure("Head.TLabel", background=CARD, foreground=MUTED,
+                     font=("Segoe UI Semibold", 9))
+        st.configure("Link.TLabel", background=CARD, foreground=ACCENT,
+                     font=("Segoe UI", 9, "underline"))
+        st.configure("Status.TLabel", background=BG, foreground=MUTED)
+        st.configure("Side.TCheckbutton", background=CARD, foreground=FG,
+                     focuscolor=CARD)
+        st.map("Side.TCheckbutton", background=[("active", CARD)],
+               indicatorcolor=[("selected", ACCENT)])
+        st.configure("TButton", padding=(8, 6), relief="flat",
+                     background="#e5e7eb", foreground=FG, borderwidth=0,
+                     focuscolor="#e5e7eb")
+        st.map("TButton", background=[("disabled", "#eef0f2"),
+                                      ("active", "#d1d5db")],
+               foreground=[("disabled", "#a3a8b0")])
+        st.configure("Small.TButton", padding=(8, 2), font=("Segoe UI", 9))
+        st.configure("Accent.TButton", background=ACCENT, foreground="white",
+                     font=("Segoe UI Semibold", 11), padding=(10, 9),
+                     focuscolor=ACCENT)
+        st.map("Accent.TButton", background=[("disabled", "#a9c0f5"),
+                                             ("active", ACCENT_HI)],
+               foreground=[("disabled", "white")])
+        st.configure("View.TButton", background=BG, foreground=MUTED,
+                     padding=(14, 5), focuscolor=BG)
+        st.map("View.TButton", background=[("active", "#e5e7eb")])
+        st.configure("ViewOn.TButton", background=STAGE, foreground="white",
+                     padding=(14, 5), focuscolor=STAGE,
+                     font=("Segoe UI Semibold", 10))
+        st.map("ViewOn.TButton", background=[("active", STAGE)])
+        for w in ("TCombobox", "TSpinbox"):
+            st.configure(w, fieldbackground="white", background="white",
+                         bordercolor="#d1d5db", lightcolor="#d1d5db",
+                         darkcolor="#d1d5db", arrowcolor=MUTED, padding=3)
+            st.map(w, fieldbackground=[("readonly", "white")],
+                   selectbackground=[("readonly", "white")],
+                   selectforeground=[("readonly", FG)],
+                   bordercolor=[("focus", ACCENT)])
+        st.configure("Horizontal.TProgressbar", background=ACCENT,
+                     troughcolor="#e5e7eb", bordercolor="#e5e7eb",
+                     lightcolor=ACCENT, darkcolor=ACCENT, thickness=6)
+        flat = dict(bordercolor=CARD, lightcolor=CARD, darkcolor=CARD)
+        st.configure("TNotebook", background=CARD, borderwidth=0,
+                     tabmargins=(0, 0, 0, 0), **flat)
+        st.configure("TNotebook.Tab", background="#eef0f3", foreground=MUTED,
+                     padding=(18, 6), borderwidth=0,
+                     font=("Segoe UI Semibold", 10), **flat)
+        st.map("TNotebook.Tab", foreground=[("selected", "white")],
+               background=[("selected", ACCENT)], **{k: [("selected", ACCENT)]
+                                                     for k in flat})
+        st.configure("Horizontal.TScale", background=CARD,
+                     troughcolor="#e5e7eb")
+        self.root.option_add("*TCombobox*Listbox.font", base)
+
+    def _build(self):
+        side = ttk.Frame(self.root, style="Side.TFrame", padding=(16, 14),
+                         width=round(306 * self.root.winfo_fpixels("1i") / 96))
+        side.pack(side="left", fill="y")
+        side.pack_propagate(False)
+        main = ttk.Frame(self.root)
+        main.pack(side="left", fill="both", expand=True)
+        self._lockable = []
+
+        def frame(parent, **kw):
+            return ttk.Frame(parent, style="Side.TFrame", **kw)
+
+        def head(parent, text, top=12):
+            ttk.Label(parent, text=text.upper(), style="Head.TLabel").pack(
+                anchor="w", pady=(top, 5))
+
+        def button(parent, text, cmd, style="TButton"):
+            b = ttk.Button(parent, text=text, command=cmd, style=style)
+            self._lockable.append(b)
+            return b
+
+        def button_row(parent, items, pady=(0, 0)):
+            row = frame(parent)
+            row.pack(fill="x", pady=pady)
+            row.columnconfigure(tuple(range(len(items))), weight=1, uniform="b")
+            for c, (text, cmd) in enumerate(items):
+                button(row, text, cmd).grid(row=0, column=c, sticky="ew",
+                                            padx=(0 if c == 0 else 5, 0))
+            return row
+
+        ttk.Label(side, text="CanoScan", style="Title.TLabel").pack(anchor="w")
+        # which scanner: pick it from the list, or let Find look on USB
+        pick = frame(side)
+        pick.pack(fill="x", pady=(4, 2))
+        self.scanner_v = tk.StringVar(value=self.model.name)
+        self.scanner_cb = ttk.Combobox(
+            pick, textvariable=self.scanner_v, state="readonly", height=20,
+            values=[m.name for m in cs.MODELS.values()])
+        self.scanner_cb.pack(side="left", fill="x", expand=True)
+        self.scanner_cb.bind("<<ComboboxSelected>>", self._on_scanner)
+        button(pick, "Find", self.find_scanner, "Small.TButton").pack(
+            side="left", padx=(6, 0), fill="y")
+        # which USB port to use: the wrong one makes scans come out black
+        px = self.root.winfo_fpixels("1i") / 96
+        ttk.Label(side, text=cs.USB_NOTE, style="Muted.TLabel",
+                  wraplength=round(270 * px), justify="left").pack(
+            anchor="w", pady=(3, 0))
+        usb = frame(side)
+        usb.pack(fill="x", pady=(2, 0))
+        more = ttk.Label(usb, text="More about the USB port...",
+                         style="Link.TLabel", cursor="hand2")
+        more.pack(side="left")
+        more.bind("<Button-1>", lambda e: self.usb_tips())
+        button(usb, "Install driver", self.install_driver,
+               "Small.TButton").pack(side="right")
+
+        # the page block sits at the bottom, whatever tab is showing
+        pages = frame(side)
+        pages.pack(side="bottom", fill="x")
+        head(pages, "Pages")
+        self.pages_v = tk.StringVar(value="No pages scanned yet.")
+        ttk.Label(pages, textvariable=self.pages_v, style="Muted.TLabel").pack(
+            anchor="w", pady=(0, 5))
+        button_row(pages, (("\u25c0 Move", lambda: self.move_page(-1)),
+                           ("Move \u25b6", lambda: self.move_page(1)),
+                           ("Delete", self.delete_page)))
+        button_row(pages, (("Save...", self.save), ("Print", self.print_page),
+                           ("Clear all", self.clear_pages)), pady=(6, 0))
+        button_row(pages, (("Read text", self.read_text),
+                           ("E-mail", self.mail_pages),
+                           ("Open", self.open_page)), pady=(6, 0))
+
+        nb = ttk.Notebook(side)
+        nb.pack(fill="both", expand=True, pady=(8, 0))
+        self.nb = nb
+        scan_tab = frame(nb, padding=(0, 4, 0, 0))
+        adj_tab = frame(nb, padding=(0, 4, 0, 0))
+        nb.add(scan_tab, text="Scan")
+        nb.add(adj_tab, text="Adjust")
+
+        # ---- Scan tab ----
+        head(scan_tab, "Document type", top=6)
+        button_row(scan_tab, [(name, lambda n=name: self.apply_preset(n))
+                              for name in PRESETS])
+        head(scan_tab, "Settings")
+        grid = frame(scan_tab)
+        grid.pack(fill="x")
+        grid.columnconfigure(1, weight=1)
+        self.mode_v = tk.StringVar(value=self.cfg.get("mode", "Color"))
+        self.dpi_v = tk.StringVar(value=self.cfg.get("dpi", "300"))
+        self.preset_v = tk.StringVar(value=self.cfg.get("paper", "A4"))
+        rows = (("Mode", self.mode_v, list(cs.MODES)),
+                ("Resolution", self.dpi_v,
+                 [str(d) for d in self.model.dpis]),
+                ("Paper", self.preset_v, list(cs.PAPER) + ["Custom"]))
+        for r, (label, var, values) in enumerate(rows):
+            ttk.Label(grid, text=label, style="Side.TLabel").grid(
+                row=r, column=0, sticky="w", pady=2, padx=(0, 10))
+            cb = ttk.Combobox(grid, textvariable=var, values=values,
+                              state="readonly")
+            cb.grid(row=r, column=1, sticky="ew", pady=2)
+            cb.bind("<<ComboboxSelected>>", self._on_combo)
+            if var is self.dpi_v:
+                self.dpi_cb = cb
+        if int(self.dpi_v.get()) not in self.model.dpis:
+            self.dpi_v.set(str(self.model.nearest_dpi(int(self.dpi_v.get()))))
+
+        head(scan_tab, "Scan area (mm)")
+        area = frame(scan_tab)
+        area.pack(fill="x")
+        area.columnconfigure((1, 3), weight=1)
+        self.vars = [tk.StringVar() for _ in range(4)]
+        self.spins = []
+        names = ("Left", "Top", "Width", "Height")
+        limits = (self.bed_w, self.bed_h, self.bed_w, self.bed_h)
+        for i, (name, var, lim) in enumerate(zip(names, self.vars, limits)):
+            r, c = divmod(i, 2)
+            ttk.Label(area, text=name, style="Side.TLabel").grid(
+                row=r, column=c * 2, sticky="w", pady=2, padx=(0, 6))
+            sp = ttk.Spinbox(area, textvariable=var, from_=0, to=lim,
+                             increment=1, width=6, command=self._sel_from_vars)
+            sp.grid(row=r, column=c * 2 + 1, sticky="ew", pady=2,
+                    padx=(0, 10 if c == 0 else 0))
+            sp.bind("<Return>", self._sel_from_vars)
+            sp.bind("<FocusOut>", self._sel_from_vars)
+            self.spins.append(sp)
+        self.info = tk.StringVar()
+        ttk.Label(scan_tab, textvariable=self.info, style="Muted.TLabel").pack(
+            anchor="w", pady=(4, 6))
+        button(scan_tab, "Auto-select from preview", self.auto_select).pack(
+            fill="x")
+
+        self.split_v = tk.BooleanVar(value=self.cfg.get("split", False))
+        self.straighten_v = tk.BooleanVar(
+            value=self.cfg.get("straighten", False))
+        ttk.Checkbutton(scan_tab, text="Split into separate items",
+                        variable=self.split_v, style="Side.TCheckbutton").pack(
+            anchor="w", pady=(10, 0))
+        ttk.Checkbutton(scan_tab, text="Straighten automatically",
+                        variable=self.straighten_v,
+                        style="Side.TCheckbutton").pack(anchor="w", pady=(2, 0))
+
+        frame(scan_tab, height=10).pack()
+        button(scan_tab, "Preview", self.start_preview).pack(fill="x",
+                                                             pady=(0, 6))
+        button(scan_tab, "Scan", self.start_scan, "Accent.TButton").pack(
+            fill="x")
+
+        # ---- Adjust tab ----
+        self.adj_hint = tk.StringVar()
+        ttk.Label(adj_tab, textvariable=self.adj_hint, style="Muted.TLabel",
+                  wraplength=260, justify="left").pack(anchor="w", pady=(6, 6))
+        self.adj_w = {}
+        for label, key, lo, hi in SLIDERS:
+            row = frame(adj_tab)
+            row.pack(fill="x", pady=3)
+            ttk.Label(row, text=label, style="Side.TLabel", width=10).pack(
+                side="left")
+            val = ttk.Label(row, text="0", style="Muted.TLabel", width=5,
+                            anchor="e")
+            val.pack(side="right")
+            var = tk.DoubleVar(value=0)
+            sc = ttk.Scale(row, from_=lo, to=hi, variable=var,
+                           command=lambda v, k=key: self._on_slider(k, float(v)))
+            sc.pack(side="left", fill="x", expand=True, padx=(4, 4))
+            self.adj_w[key] = (var, val, sc)
+        self.auto_v = tk.BooleanVar(value=False)
+        self.auto_cb = ttk.Checkbutton(
+            adj_tab, text="Auto tone (stretch levels)", variable=self.auto_v,
+            style="Side.TCheckbutton", command=self._on_auto)
+        self.auto_cb.pack(anchor="w", pady=(6, 8))
+        button_row(adj_tab, (("Straighten", self.straighten_page),
+                             ("Crop to item", self.crop_page)))
+        button_row(adj_tab, (("\u21ba Left", lambda: self.rotate_page(90)),
+                             ("Right \u21bb", lambda: self.rotate_page(-90)),
+                             ("Flip", self.flip_page)), pady=(6, 0))
+        button_row(adj_tab, (("Reset", self.reset_adjust),
+                             ("Apply to all", self.adjust_all)), pady=(6, 0))
+
+        # ---- right side: view switch, canvas, page strip, status line ----
+        bottom = ttk.Frame(main, padding=(12, 6, 12, 8))
+        bottom.pack(side="bottom", fill="x")
+        self.status = tk.StringVar(value="Ready.")
+        ttk.Label(bottom, textvariable=self.status, style="Status.TLabel").pack(
+            side="left")
+        self.prog = ttk.Progressbar(bottom, maximum=100, length=180)
+        self.prog.pack(side="right")
+        self.stop_btn = ttk.Button(bottom, text="Stop", style="Small.TButton",
+                                   command=self.stop_scan, state="disabled")
+        self.stop_btn.pack(side="right", padx=(0, 8))
+        self._cancel = threading.Event()
+
+        self.strip = tk.Canvas(main, height=self.thumb_h + 30, bg=BG,
+                               highlightthickness=0)
+        self.strip.pack(side="bottom", fill="x", padx=12)
+        self.strip.bind("<MouseWheel>", lambda e: self.strip.xview_scroll(
+            -1 if e.delta > 0 else 1, "units"))
+
+        top = ttk.Frame(main, padding=(12, 10, 12, 0))
+        top.pack(side="top", fill="x")
+        self.view_btn = {}
+        for name, text in (("glass", "Glass"), ("page", "Page")):
+            b = ttk.Button(top, text=text, style="View.TButton",
+                           command=lambda n=name: self.set_view(n))
+            b.pack(side="left")
+            self.view_btn[name] = b
+        self.caption = tk.StringVar()
+        ttk.Label(top, textvariable=self.caption, style="Status.TLabel").pack(
+            side="right")
+
+        self.canvas = tk.Canvas(main, bg=STAGE, highlightthickness=0,
+                                cursor="crosshair")
+        self.canvas.pack(side="top", fill="both", expand=True,
+                         padx=(12, 12), pady=(0, 8))
+        self.canvas.bind("<Configure>", lambda e: self._later("redraw", 40,
+                                                              self._redraw))
+        self.canvas.bind("<Motion>", self._on_hover)
+        self.canvas.bind("<ButtonPress-1>", self._on_press)
+        self.canvas.bind("<B1-Motion>", self._on_drag)
+        self.canvas.bind("<ButtonRelease-1>", self._on_release)
+        self._mark_view()
+
+    def _later(self, name, ms, fn):
+        """Run fn after ms, replacing any pending call with the same name."""
+        job = self._jobs.pop(name, None)
+        if job:
+            self.root.after_cancel(job)
+
+        def run():
+            self._jobs.pop(name, None)
+            fn()
+        self._jobs[name] = self.root.after(ms, run)
+
+    # ---- views ----
+    def set_view(self, view):
+        if view == "page" and not self.pages:
+            self.status.set("Scan a page first.")
+            return
+        self.view = view
+        self._mark_view()
+        self._redraw()
+
+    def _mark_view(self):
+        for name, b in self.view_btn.items():
+            b.configure(style="ViewOn.TButton" if name == self.view
+                        else "View.TButton")
+
+    def _redraw(self):
+        if self.canvas.winfo_width() < 50 or self.canvas.winfo_height() < 50:
+            return
+        if self.view == "page" and self.pages:
+            self._draw_page()
+        else:
+            self.view = "glass"
+            self._mark_view()
+            self._draw_glass()
+
+    # ---- page view ----
+    def _draw_page(self):
+        c = self.canvas
+        c.configure(cursor="arrow")
+        cw, ch = c.winfo_width(), c.winfo_height()
+        page = self.pages[self.current]
+        side = max(64, max(cw, ch) - 2 * self.pad)
+        img = page.render(max_side=side)
+        if img.mode == "1":
+            img = img.convert("L")
+        img.thumbnail((cw - 2 * self.pad, ch - 2 * self.pad))
+        self._photo = ImageTk.PhotoImage(img)
+        c.delete("all")
+        c.create_image(cw // 2, ch // 2, image=self._photo)
+        w, h = page.img.size
+        kind = "black & white" if page.bw else (
+            "colour" if page.img.mode == "RGB" else "gray")
+        self.caption.set(f"Page {self.current + 1} of {len(self.pages)}  \u00b7  "
+                         f"{w} x {h} px  \u00b7  {page.dpi} dpi  \u00b7  {kind}")
+
+    # ---- glass view ----
+    def _draw_glass(self):
+        c = self.canvas
+        c.configure(cursor="crosshair")
+        self.caption.set("Drag on the glass to choose what to scan")
+        cw, ch = c.winfo_width(), c.winfo_height()
+        r, pad = self.ruler, self.pad
+        self.scale = max(0.3, min((cw - r - 2 * pad) / self.bed_w,
+                                  (ch - r - 2 * pad) / self.bed_h))
+        bw, bh = round(self.bed_w * self.scale), round(self.bed_h * self.scale)
+        self.bw, self.bh = bw, bh
+        self.ox = r + (cw - r - bw) // 2
+        self.oy = r + (ch - r - bh) // 2
+        if self.preview is not None:
+            self.bright = self.preview.resize((bw, bh), Image.LANCZOS)
+            self.dim = ImageEnhance.Brightness(self.bright).enhance(0.45)
+        else:
+            self.bright = Image.new("RGB", (bw, bh), "#f4f5f7")
+            self.dim = Image.new("RGB", (bw, bh), "#6e7076")
+
+        c.delete("all")
+        ox, oy, s = self.ox, self.oy, self.scale
+        for mm in range(0, int(self.bed_w) + 1, 10):      # top ruler
+            x = ox + mm * s
+            big = mm % 50 == 0
+            c.create_line(x, oy - (9 if big else 4), x, oy - 1, fill="#8b919c")
+            if big:
+                c.create_text(x, oy - 17, text=str(mm), fill="#aab0ba",
+                              font=("Segoe UI", 8))
+        for mm in range(0, int(self.bed_h) + 1, 10):      # left ruler
+            y = oy + mm * s
+            big = mm % 50 == 0
+            c.create_line(ox - (9 if big else 4), y, ox - 1, y, fill="#8b919c")
+            if big:
+                c.create_text(ox - 12, y, text=str(mm), fill="#aab0ba",
+                              font=("Segoe UI", 8), anchor="e")
+        self.img_item = c.create_image(ox, oy, anchor="nw")
+        c.create_rectangle(ox - 1, oy - 1, ox + bw, oy + bh, outline="#6b7280")
+        if self.preview is None:
+            c.create_text(ox + bw / 2, oy + bh / 2, fill="#9ca3af",
+                          font=("Segoe UI", 11), justify="center",
+                          text="Press Preview to see\nwhat is on the glass")
+        self.rect_item = c.create_rectangle(0, 0, 0, 0, outline=ACCENT, width=2)
+        self.tag_bg = c.create_rectangle(0, 0, 0, 0, fill=ACCENT, outline="")
+        self.tag_item = c.create_text(0, 0, anchor="w", fill="white",
+                                      font=("Segoe UI Semibold", 9))
+        self.handle_items = {k: c.create_rectangle(
+            0, 0, 0, 0, fill="white", outline=ACCENT) for k in HANDLES}
+        self.live_item = c.create_image(0, 0, anchor="nw")
+        c.tag_lower(self.live_item, self.rect_item)
+        self.live_line = c.create_line(0, 0, 0, 0, fill=ACCENT, width=2)
+        self._draw_selection()
+        self._draw_live()
+
+    # ---- the scan, as it comes in ----
+    def _on_live(self, area, picture, fraction):
+        """From the scan's thread: the part of `area` scanned so far."""
+        self._live = (area, picture, fraction)
+        if not self._live_due:
+            self._live_due = True
+            self.root.after(0, self._draw_live)
+
+    def _draw_live(self):
+        self._live_due = False
+        if not self._glass_ready():
+            return
+        c = self.canvas
+        if not self._live or not self.busy:
+            self._live = self._live_photo = None
+            c.itemconfigure(self.live_item, image="")
+            c.coords(self.live_line, 0, 0, 0, 0)
+            return
+        (l, t, w, h), picture, fraction = self._live
+        s = self.scale
+        x0, y0 = round(l * s), round(t * s)
+        pw = max(1, min(round(w * s), self.bw - x0))
+        ph = max(1, min(round(h * s * fraction), self.bh - y0))
+        self._live_photo = ImageTk.PhotoImage(
+            picture.convert("RGB").resize((pw, ph), Image.BILINEAR))
+        c.itemconfigure(self.live_item, image=self._live_photo)
+        c.coords(self.live_item, self.ox + x0, self.oy + y0)
+        if fraction < 1:               # where the carriage is
+            y = self.oy + y0 + ph
+            c.coords(self.live_line, self.ox + x0, y, self.ox + x0 + pw, y)
+        else:
+            c.coords(self.live_line, 0, 0, 0, 0)
+
+    def _glass_ready(self):
+        return self.view == "glass" and hasattr(self, "img_item")
+
+    def _sel_px(self):
+        x, y, w, h = self.sel
+        s = self.scale
+        return (round(x * s), round(y * s), round((x + w) * s),
+                round((y + h) * s))
+
+    def _handle_pos(self):
+        x0, y0, x1, y1 = self._sel_px()
+        xm, ym = (x0 + x1) // 2, (y0 + y1) // 2
+        pts = {"nw": (x0, y0), "n": (xm, y0), "ne": (x1, y0), "e": (x1, ym),
+               "se": (x1, y1), "s": (xm, y1), "sw": (x0, y1), "w": (x0, ym)}
+        return {k: (self.ox + px, self.oy + py) for k, (px, py) in pts.items()}
+
+    def _draw_selection(self):
+        if not self._glass_ready():
+            return
+        c = self.canvas
+        x0, y0, x1, y1 = self._sel_px()
+        x1, y1 = min(x1, self.bw), min(y1, self.bh)
+        img = self.dim.copy()
+        if x1 > x0 and y1 > y0:
+            img.paste(self.bright.crop((x0, y0, x1, y1)), (x0, y0))
+        self._photo = ImageTk.PhotoImage(img)
+        c.itemconfigure(self.img_item, image=self._photo)
+        ox, oy = self.ox, self.oy
+        c.coords(self.rect_item, ox + x0, oy + y0, ox + x1, oy + y1)
+        hs = self.hs
+        for k, (hx, hy) in self._handle_pos().items():
+            c.coords(self.handle_items[k], hx - hs, hy - hs, hx + hs, hy + hs)
+        text = f"{_fmt(self.sel[2])} x {_fmt(self.sel[3])} mm"
+        ty = oy + y0 + 13 if y0 < 24 else oy + y0 - 12
+        c.itemconfigure(self.tag_item, text=text)
+        c.coords(self.tag_item, ox + x0 + 8, ty)
+        bb = c.bbox(self.tag_item)
+        c.coords(self.tag_bg, bb[0] - 5, bb[1] - 2, bb[2] + 5, bb[3] + 2)
+
+    # ---- selection ----
+    def set_selection(self, sel, custom=True):
+        x, y, w, h = sel
+        x = min(max(0.0, x), self.bed_w - MIN_MM)
+        y = min(max(0.0, y), self.bed_h - MIN_MM)
+        w = min(max(MIN_MM, w), self.bed_w - x)
+        h = min(max(MIN_MM, h), self.bed_h - y)
+        self.sel = [x, y, w, h]
+        if custom:
+            self.preset_v.set("Custom")
+        self._syncing = True
+        for var, v in zip(self.vars, self.sel):
+            var.set(_fmt(v))
+        self._syncing = False
+        self._update_info()
+        self._draw_selection()
+
+    def _sel_from_vars(self, _=None):
+        if self._syncing:
+            return
+        try:
+            vals = [float(v.get().replace(",", ".")) for v in self.vars]
+        except ValueError:
+            vals = list(self.sel)
+        if [round(v, 1) for v in vals] != [round(v, 1) for v in self.sel]:
+            self.set_selection(vals)
+        else:
+            self.set_selection(self.sel, custom=False)
+
+    def _on_combo(self, event):
+        event.widget.selection_clear()
+        name = self.preset_v.get()
+        if event.widget.cget("textvariable") == str(self.preset_v) \
+                and name in cs.PAPER:
+            w, h = self.model.bed if name == "Full bed" else cs.PAPER[name]
+            self.set_selection((0, 0, w, h), custom=False)
+        self._update_info()
+
+    def apply_preset(self, name):
+        mode, dpi = PRESETS[name]
+        dpi = str(self.model.nearest_dpi(int(dpi)))
+        self.mode_v.set(mode)
+        self.dpi_v.set(dpi)
+        self._update_info()
+        self.status.set(f"{name}: {mode.lower()}, {dpi} dpi.")
+
+    def _update_info(self):
+        dpi = int(self.dpi_v.get())
+        w = round(self.sel[2] / 25.4 * dpi)
+        h = round(self.sel[3] / 25.4 * dpi)
+        per = {"Color": 3}.get(self.mode_v.get(), 1)
+        self.info.set(f"{w} x {h} px  \u00b7  about {w * h * per / 1e6:.1f} MB")
+
+    def auto_select(self):
+        if self.preview is None:
+            messagebox.showinfo("Auto-select", "Run a preview first.")
+            return
+        box = cs.detect_content(self.preview, self.model.bed)
+        if box is None:
+            messagebox.showinfo("Auto-select",
+                                "Could not find anything on the glass.")
+            return
+        self.set_view("glass")
+        self.set_selection(box)
+        if box[2] * box[3] > 0.93 * self.bed_w * self.bed_h:
+            # typical with the lid open in a lit room: the empty glass then
+            # scans as uneven gray, which cannot be told from an item
+            self.status.set("Everything looks covered - close the lid, or "
+                            "drag the area by hand.")
+        else:
+            self.status.set("Area set around what was found on the glass.")
+
+    # ---- mouse on the glass ----
+    def _to_mm(self, e):
+        return ((e.x - self.ox) / self.scale, (e.y - self.oy) / self.scale)
+
+    def _hit(self, e):
+        if not self._glass_ready():
+            return None
+        tol = self.hs + 3
+        for k, (hx, hy) in self._handle_pos().items():
+            if abs(e.x - hx) <= tol and abs(e.y - hy) <= tol:
+                return k
+        x0, y0, x1, y1 = self._sel_px()
+        px, py = e.x - self.ox, e.y - self.oy
+        if x0 < px < x1 and y0 < py < y1:
+            return "move"
+        return None
+
+    def _on_hover(self, e):
+        if self._glass_ready() and not self.drag:
+            self.canvas.configure(cursor=CURSORS[self._hit(e)])
+
+    def _on_press(self, e):
+        if self.busy or not self._glass_ready():
+            return
+        kind = self._hit(e) or "new"
+        mx, my = self._to_mm(e)
+        if kind == "new":
+            mx = min(max(0.0, mx), self.bed_w)
+            my = min(max(0.0, my), self.bed_h)
+        self.drag = (kind, mx, my, list(self.sel))
+
+    def _on_drag(self, e):
+        if not self.drag or not self._glass_ready():
+            return
+        kind, sx, sy, (x, y, w, h) = self.drag
+        mx, my = self._to_mm(e)
+        dx, dy = mx - sx, my - sy
+        if kind == "move":
+            nx = min(max(0.0, x + dx), self.bed_w - w)
+            ny = min(max(0.0, y + dy), self.bed_h - h)
+            self.set_selection((nx, ny, w, h))
+            return
+        if kind == "new":
+            cx = min(max(0.0, mx), self.bed_w)
+            cy = min(max(0.0, my), self.bed_h)
+            l, r = sorted((sx, cx))
+            t, b = sorted((sy, cy))
+            if r - l < 1 or b - t < 1:
+                return
+        else:
+            l, t, r, b = x, y, x + w, y + h
+            if "w" in kind:
+                l = min(max(0.0, l + dx), r - MIN_MM)
+            if "e" in kind:
+                r = max(min(self.bed_w, r + dx), l + MIN_MM)
+            if "n" in kind:
+                t = min(max(0.0, t + dy), b - MIN_MM)
+            if "s" in kind:
+                b = max(min(self.bed_h, b + dy), t + MIN_MM)
+        self.set_selection((l, t, r - l, b - t))
+
+    def _on_release(self, _):
+        self.drag = None
+
+    # ---- background work ----
+    def _lock(self, busy):
+        self.busy = busy
+        for b in self._lockable:
+            b.configure(state="disabled" if busy else "normal")
+        self.scanner_cb.configure(state="disabled" if busy else "readonly")
+
+    # ---- which scanner ----
+    def set_model(self, model):
+        """Switch the window to `model`: its glass size and resolutions."""
+        if model is not self.model:
+            self.preview = None            # that was another scanner's glass
+        self.model = model
+        self.scanner_v.set(model.name)
+        self.dpi_cb.configure(values=[str(d) for d in model.dpis])
+        if int(self.dpi_v.get()) not in model.dpis:
+            self.dpi_v.set(str(model.nearest_dpi(int(self.dpi_v.get()))))
+        for sp, lim in zip(self.spins, model.bed * 2):
+            sp.configure(to=lim)
+        if self.preset_v.get() == "Full bed":
+            self.sel = [0, 0, model.bed[0], model.bed[1]]
+        self.set_selection(self.sel, custom=False)     # fit it on this glass
+        self._redraw()
+
+    def _learn(self, model):
+        """Ask the driver what an untried scanner can do (glass, dpi)."""
+        if model.known or self.demo or not cs.driver_installed():
+            return
+
+        def done(ok):
+            self.set_model(model)
+            self.status.set(
+                f"{model.name}: {_fmt(model.bed[0])} x {_fmt(model.bed[1])} "
+                f"mm glass, up to {model.dpis[-1]} dpi." if ok else
+                f"{model.name}: the driver did not say what it can do; "
+                "using standard settings.")
+        self._work(f"Asking the {model.name} what it can do...",
+                   lambda progress: cs.read_caps(model), done,
+                   failed="Could not read the scanner's settings")
+
+    def _on_scanner(self, event=None):
+        self.scanner_cb.selection_clear()
+        model = next(m for m in cs.MODELS.values()
+                     if m.name == self.scanner_v.get())
+        self.set_model(model)
+        note = "" if model.tested else "  Not tried on a real one yet."
+        self.status.set(f"Scanner set to {model.name}.{note}")
+        try:
+            if dict(cs.find_scanners()).get(model):
+                self._learn(model)
+        except OSError:
+            pass
+
+    def find_scanner(self, quiet=False):
+        """Look on USB for a supported scanner and switch to it."""
+        if self.busy:
+            return
+        title = "Find scanner"
+        try:
+            found = cs.find_scanners()
+        except OSError as e:
+            self.status.set("Could not look for scanners.")
+            if not quiet:
+                messagebox.showerror(title, str(e))
+            return
+        if not found:
+            self.status.set("No supported scanner found on USB.")
+            if not quiet:
+                messagebox.showinfo(
+                    title, "No supported scanner is connected.\n\nPlug the "
+                    "scanner into a port on the motherboard (back of the "
+                    "PC), wait a few seconds and press Find again.")
+            return
+        ready = [m for m, ok in found if ok]
+        models = [m for m, _ok in found]
+        if self.model in ready:
+            model = self.model
+        elif ready:
+            model = ready[0]
+        else:
+            model = self.model if self.model in models else models[0]
+        self.set_model(model)
+        if model not in ready:
+            text = (f"Found the {model.name}, but it has no driver on this "
+                    "USB port yet.")
+            self.status.set(text + " Press Install driver.")
+            if not quiet:
+                messagebox.showinfo(title, text + "\n\nPress Install driver.")
+            return
+        others = [m.name for m in models if m is not model]
+        self.status.set(f"Found the {model.name}." + (
+            f" Also connected: {', '.join(others)}." if others else ""))
+        self._learn(model)
+
+    def usb_tips(self):
+        messagebox.showinfo("Which USB port to use", cs.USB_TIPS)
+
+    def install_driver(self):
+        """Give the scanner Windows' WinUSB driver on the port it is in now
+        (the Device Manager steps of CLAUDE.md, done by winusb_setup.py)."""
+        import winusb_setup as wu
+        title = "Scanner driver"
+        try:
+            found = wu.scanners()
+        except OSError as e:
+            messagebox.showerror(title, str(e))
+            return
+        if not found:
+            messagebox.showinfo(
+                title, "No supported scanner is connected.\n\nPlug its USB cable "
+                "into a port on the motherboard (back of the PC), wait a few "
+                "seconds and press Install driver again.")
+            return
+        if all(wu.has_winusb(svc) for _i, _n, svc in found):
+            self.status.set("Scanner driver: already installed on this port.")
+            messagebox.showinfo(
+                title, "The WinUSB driver is already installed for the "
+                "scanner on this USB port. Nothing to do.")
+            return
+        other = sorted({svc for _i, _n, svc in found
+                        if svc and not wu.has_winusb(svc)})
+        text = ("This gives the scanner Windows' own WinUSB driver on the USB "
+                "port it is plugged into now - the same as the Device Manager "
+                "steps in CLAUDE.md. Nothing is downloaded.\n\n")
+        if other:
+            text += (f"The scanner uses another driver now ({', '.join(other)})"
+                     "; it will be replaced.\n\n")
+        text += ("Windows will ask for administrator permission.\n\n"
+                 "Install the driver?")
+        if not messagebox.askyesno(title, text):
+            return
+
+        def done(res):
+            cs._log(f"driver install: {res}")
+            self.status.set("Scanner driver: installed." if res.get("ok")
+                            else "Scanner driver: not installed.")
+            if res.get("ok"):
+                self.find_scanner(quiet=True)
+            if res.get("ok"):
+                messagebox.showinfo(title, res["message"])
+            elif res.get("cancelled"):
+                messagebox.showinfo(title, res["message"])
+            else:
+                messagebox.showerror(
+                    title, res.get("message", "The install failed.") +
+                    "\n\nYou can still do it by hand: see 'Installing the "
+                    "WinUSB driver' in CLAUDE.md.")
+
+        self._work("Installing the scanner driver - answer the Windows "
+                   "permission prompt...", lambda progress: wu.install_elevated(),
+                   done, failed="Driver install failed")
+
+    def _work(self, message, job, done, failed="Scan failed", timed=False,
+              eta=None):
+        """Run job(progress) off the UI thread, then done(result) on it.
+
+        timed marks a scan: the status line then shows the time spent and the
+        time left, and Stop works. eta is how long it should take in seconds
+        (cs.estimate_time), or None when nothing similar was scanned yet."""
+        if self.busy:
+            return
+        self._lock(True)
+        self.prog["value"] = 0
+        self.status.set(message)
+        self._cancel = threading.Event()
+        cancel = self._cancel
+        clock = {"t0": time.time(), "pct": 0.0, "first": None, "on": timed}
+        if timed:
+            self.stop_btn.configure(state="normal")
+
+        def progress(v):
+            if timed:                  # the ticker below draws the bar
+                if clock["first"] is None and v > 0:
+                    clock["first"] = time.time()
+                clock["pct"] = v
+            else:
+                self.root.after(0, lambda: self.prog.configure(value=v))
+
+        def tick():
+            if not clock["on"]:
+                return
+            now = time.time()
+            spent, pct, first = now - clock["t0"], clock["pct"], clock["first"]
+            # Once image data flows, its rate says how long is left. Before
+            # that (warm-up, calibration, or a driver that delivers the whole
+            # scan at the end) only earlier scans can tell.
+            left = None
+            if pct >= 99.5:
+                left = 0.0
+            elif first and pct > 3 and now - first > 2:
+                left = (now - first) * (100 - pct) / pct
+            elif eta:
+                left = max(0.0, eta - spent)
+            if cancel.is_set():
+                text = "Stopping - waiting for the scanner to park..."
+            else:
+                text = f"{message}  {_clock(spent)} so far"
+                if left is None:
+                    text += " (no time estimate for this setting yet)"
+                elif left >= 1.5:
+                    text += f", about {_clock(left)} left"
+                elif eta and not first and spent > eta * 1.15 + 5:
+                    text += ", taking longer than usual"
+                else:
+                    text += ", almost done"
+            self.status.set(text)
+            self.prog["value"] = pct if left is None else \
+                100 * spent / (spent + max(left, 0.5))
+            self.root.after(500, tick)
+
+        def finish(result, err):
+            clock["on"] = False
+            self._live = None
+            self.stop_btn.configure(state="disabled")
+            self._lock(False)
+            self.prog["value"] = 0
+            self._draw_live()              # takes the live picture away
+            if isinstance(err, cs.ScanCancelled):
+                self.status.set("Scan stopped.")
+            elif err is not None:
+                self.status.set(failed + ".")
+                messagebox.showerror(failed, str(err))
+            else:
+                done(result)
+
+        def run():
+            try:
+                result = job(progress)
+                self.root.after(0, finish, result, None)
+            except Exception as e:           # reported to the user
+                self.root.after(0, finish, None, e)
+
+        threading.Thread(target=run, daemon=True).start()
+        if timed:
+            tick()
+
+    def stop_scan(self):
+        """Ask the running scan to stop. The driver sends the carriage home
+        first, so it takes a few seconds. The scan is never ended by force
+        (see cs._interrupt)."""
+        if self.busy and not self._cancel.is_set():
+            self._cancel.set()
+            self.stop_btn.configure(state="disabled")
+            self.status.set("Stopping - waiting for the scanner to park...")
+
+    def start_preview(self):
+        model = self.model
+
+        area = (0, 0) + model.bed
+
+        def job(progress):
+            return self.backend(
+                "Color", 75, area, progress, model=model, cancel=self._cancel,
+                live=lambda pic, part: self._on_live(area, pic, part))
+
+        def done(img):
+            self.preview = img.convert("RGB")
+            self.view = "glass"
+            self._mark_view()
+            self._redraw()
+            self.status.set("Preview ready. Drag on the glass to pick an area.")
+        self.set_view("glass")
+        self._work("Previewing the whole glass...", job, done, timed=True,
+                   eta=cs.estimate_time(model, "Color", 75))
+
+    def start_scan(self):
+        dpi = int(self.dpi_v.get())
+        area = tuple(round(v, 1) for v in self.sel)
+        mode = cs.MODES[self.mode_v.get()]
+        bw = mode == "Lineart"       # scanned in gray, thresholded per page
+        split, straighten = self.split_v.get(), self.straighten_v.get()
+        model = self.model
+
+        def job(progress):
+            img = self.backend(
+                "Gray" if bw else mode, dpi, area, progress, model=model,
+                cancel=self._cancel,
+                live=lambda pic, part: self._on_live(area, pic, part))
+            if split:
+                return cs.split_items(img, straighten)
+            if straighten:
+                return [cs.rotate_fine(img, cs.deskew_angle(img))]
+            return [img]
+
+        def done(items):
+            for img in items:
+                self.pages.append(Page(img, dpi, bw))
+            self.current = len(self.pages) - 1
+            self._load_adjust(self.pages[self.current])
+            self.view = "page"
+            self._mark_view()
+            self._redraw()
+            self._refresh_strip()
+            n = len(items)
+            self.status.set(f"Added {n} page{'s' if n != 1 else ''} "
+                            f"({len(self.pages)} in total).")
+            if not self.demo:
+                self._save_settings()
+        self.set_view("glass")             # the scan shows there as it comes
+        self._work(f"Scanning at {dpi} dpi...", job, done, timed=True,
+                   eta=cs.estimate_time(model, mode, dpi, area))
+
+    # ---- adjustments ----
+    def _page(self):
+        if self.pages and self.current is not None:
+            return self.pages[self.current]
+        return None
+
+    def _need_page(self):
+        if self._page() is None:
+            messagebox.showinfo("Pages", "Scan a page first.")
+            return None
+        return self._page()
+
+    def _load_adjust(self, page):
+        """Show a page's adjustments on the sliders (None = no page)."""
+        self._syncing = True
+        adj = page.adj if page else cs.ADJ_DEFAULT
+        for key, (var, val, sc) in self.adj_w.items():
+            var.set(adj[key])
+            val.configure(text=_fmt(adj[key]) if key == "angle"
+                          else str(int(adj[key])))
+            usable = page is not None
+            if key == "threshold":
+                usable = usable and page.bw
+            if key == "saturation":
+                usable = usable and page.img.mode == "RGB" and not page.bw
+            sc.state(["!disabled"] if usable else ["disabled"])
+        self.auto_v.set(bool(adj["auto"]))
+        self.auto_cb.state(["!disabled"] if page else ["disabled"])
+        self.adj_hint.set(
+            f"Adjusting page {self.current + 1}. The scan itself is kept, so "
+            "every change can be undone with Reset." if page else
+            "Scan a page, then fine-tune it here.")
+        self._syncing = False
+
+    def _on_slider(self, key, value):
+        page = self._page()
+        if self._syncing or page is None:
+            return
+        value = round(value, 1) if key == "angle" else int(round(value))
+        if page.adj[key] == value:
+            return
+        page.adj[key] = value
+        self.adj_w[key][1].configure(text=_fmt(value) if key == "angle"
+                                     else str(value))
+        self._page_changed(page)
+
+    def _on_auto(self):
+        page = self._page()
+        if page:
+            page.adj["auto"] = bool(self.auto_v.get())
+            self._page_changed(page)
+
+    def _page_changed(self, page, pixels=False):
+        page.changed(pixels)
+        if self.view != "page":
+            self.view = "page"
+            self._mark_view()
+        self._later("page", 30, self._redraw)
+        self._later("strip", 350, self._refresh_strip)
+
+    def reset_adjust(self):
+        page = self._need_page()
+        if page:
+            page.adj = dict(cs.ADJ_DEFAULT)
+            self._load_adjust(page)
+            self._page_changed(page)
+
+    def adjust_all(self):
+        page = self._need_page()
+        if page:
+            for other in self.pages:
+                if other is not page:
+                    angle = other.adj["angle"]      # tilt is per page
+                    other.adj = dict(page.adj, angle=angle)
+                    other.changed()
+            self._refresh_strip()
+            self.status.set("Adjustments copied to every page.")
+
+    def straighten_page(self):
+        page = self._need_page()
+        if page:
+            angle = cs.deskew_angle(page.img)
+            page.adj["angle"] = angle
+            self._load_adjust(page)
+            self._page_changed(page)
+            self.status.set(f"Straightened by {_fmt(angle)}\u00b0." if angle
+                            else "Already looks straight.")
+
+    def crop_page(self):
+        page = self._need_page()
+        if page:
+            img = cs.rotate_fine(page.img, page.adj["angle"])
+            page.img = cs.crop_to_content(img)
+            page.adj["angle"] = 0.0
+            self._load_adjust(page)
+            self._page_changed(page, pixels=True)
+
+    def rotate_page(self, degrees):
+        page = self._need_page()
+        if page:
+            page.img = page.img.rotate(degrees, expand=True)
+            self._page_changed(page, pixels=True)
+
+    def flip_page(self):
+        page = self._need_page()
+        if page:
+            page.img = page.img.transpose(Image.FLIP_LEFT_RIGHT)
+            self._page_changed(page, pixels=True)
+
+    # ---- pages ----
+    def _refresh_strip(self):
+        c = self.strip
+        c.delete("all")
+        n = len(self.pages)
+        self.pages_v.set("No pages scanned yet." if n == 0 else
+                         f"{n} page{'s' if n != 1 else ''} ready to save.")
+        x, top = 6, 6
+        for i, page in enumerate(self.pages):
+            if page.stale or page.thumb is None:
+                t = page.render(max_side=self.thumb_h * 3)
+                if t.mode == "1":
+                    t = t.convert("L")
+                t.thumbnail((self.thumb_h * 2, self.thumb_h))
+                page.thumb = ImageTk.PhotoImage(t)
+                page.stale = False
+            tw, th = page.thumb.width(), page.thumb.height()
+            tag = f"p{i}"
+            sel = i == self.current
+            c.create_rectangle(x - 3, top - 3, x + tw + 3, top + th + 3,
+                               width=2, tags=tag, fill="white",
+                               outline=ACCENT if sel else "#d1d5db")
+            c.create_image(x, top, anchor="nw", image=page.thumb, tags=tag)
+            c.create_text(x + tw / 2, top + self.thumb_h + 12,
+                          text=str(i + 1), tags=tag,
+                          fill=ACCENT if sel else MUTED,
+                          font=("Segoe UI Semibold" if sel else "Segoe UI", 9))
+            c.tag_bind(tag, "<Button-1>", lambda e, i=i: self.select_page(i))
+            if sel:
+                sel_x = (x, x + tw)
+            x += tw + 16
+        c.configure(scrollregion=(0, 0, max(x, 1), self.thumb_h + 30))
+        if n and self.current is not None and x > c.winfo_width() > 1:
+            c.xview_moveto(max(0.0, (sel_x[0] - 40) / x))
+
+    def select_page(self, i):
+        self.current = i
+        self._load_adjust(self.pages[i])
+        self.view = "page"
+        self._mark_view()
+        self._redraw()
+        self._refresh_strip()
+
+    def _after_page_list_change(self):
+        if not self.pages:
+            self.current = None
+            self.view = "glass"
+        self._load_adjust(self._page())
+        self._mark_view()
+        self._redraw()
+        self._refresh_strip()
+
+    def move_page(self, step):
+        page = self._need_page()
+        j = (self.current or 0) + step
+        if page and 0 <= j < len(self.pages):
+            i = self.current
+            self.pages[i], self.pages[j] = self.pages[j], self.pages[i]
+            self.current = j
+            self._after_page_list_change()
+
+    def delete_page(self):
+        if self._need_page():
+            del self.pages[self.current]
+            self.current = (min(self.current, len(self.pages) - 1)
+                            if self.pages else None)
+            self._after_page_list_change()
+
+    def _on_delete_key(self, event):
+        if not isinstance(event.widget, (ttk.Spinbox, ttk.Entry, tk.Entry)) \
+                and self._page() and not self.busy:
+            self.delete_page()
+
+    def clear_pages(self):
+        if self.pages and messagebox.askyesno(
+                "Clear all", f"Remove all {len(self.pages)} scanned pages?"):
+            self.pages.clear()
+            self._after_page_list_change()
+
+    def save(self):
+        if not self.pages:
+            messagebox.showinfo("Save", "Scan a page first.")
+            return
+        path = filedialog.asksaveasfilename(
+            initialdir=self.cfg.get("save_dir") or None, initialfile="scan",
+            defaultextension=".pdf", filetypes=SAVE_TYPES)
+        if not path:
+            return
+        self.cfg["save_dir"] = os.path.dirname(path)
+        pages = list(self.pages)
+
+        def job(progress):
+            out = []
+            for n, p in enumerate(pages):
+                out.append((p.render(), p.dpi))
+                progress(100 * (n + 1) / (len(pages) + 1))
+            return cs.save_pages(out, path)
+
+        def done(files):
+            self.status.set(f"Saved {len(files)} file"
+                            f"{'s' if len(files) != 1 else ''}: {files[0]}")
+            if not self.demo:
+                self._save_settings()
+        self._work("Saving...", job, done, failed="Save failed")
+
+    def print_page(self):
+        """Send the current page to Windows' print dialog (a 'copy')."""
+        page = self._need_page()
+        if not page:
+            return
+        try:
+            fd, tmp = tempfile.mkstemp(prefix="canoscan-print-", suffix=".png")
+            os.close(fd)
+            page.render().save(tmp, "PNG", dpi=(page.dpi, page.dpi))
+            os.startfile(tmp, "print")
+            self.status.set("Sent to the Windows print dialog.")
+        except OSError as e:
+            messagebox.showerror("Print failed", str(e))
+
+    # ---- extras, after Canon's CanoScan Toolbox: OCR, Mail, open in app ----
+    def read_text(self):
+        """Read the text on the current page with Windows' own OCR."""
+        page = self._need_page()
+        if not page:
+            return
+        img = page.render()
+        self._work("Reading the text on the page...",
+                   lambda progress: scan_extras.ocr_text(img),
+                   self._show_text, failed="Could not read the text")
+
+    def _show_text(self, text):
+        if not text:
+            self.status.set("No text found on this page.")
+            messagebox.showinfo(
+                "Read text", "No text was found on this page.\n\nText reads "
+                "best from an upright page scanned at 300 dpi.")
+            return
+        n = len(text.split())
+        self.status.set(f"Found {n} word{'s' if n != 1 else ''} on the page.")
+        win = tk.Toplevel(self.root)
+        win.title("Text on the page")
+        win.geometry("620x460")
+        win.transient(self.root)
+        bar = ttk.Frame(win, padding=8)
+        bar.pack(side="bottom", fill="x")
+        box = tk.Text(win, wrap="word", font=("Segoe UI", 10), relief="flat",
+                      padx=10, pady=8)
+        box.pack(fill="both", expand=True)
+        box.insert("1.0", text)
+
+        def copy():
+            self.root.clipboard_clear()
+            self.root.clipboard_append(box.get("1.0", "end-1c"))
+            self.status.set("Text copied to the clipboard.")
+
+        def save():
+            path = filedialog.asksaveasfilename(
+                parent=win, initialdir=self.cfg.get("save_dir") or None,
+                initialfile="scan", defaultextension=".txt",
+                filetypes=[("Text file", "*.txt")])
+            if path:
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(box.get("1.0", "end-1c") + "\n")
+                self.status.set(f"Text saved: {path}")
+        ttk.Button(bar, text="Copy all", command=copy).pack(side="left")
+        ttk.Button(bar, text="Save as text...", command=save).pack(
+            side="left", padx=6)
+        ttk.Button(bar, text="Close", command=win.destroy).pack(side="right")
+
+    def mail_pages(self):
+        """Put all pages, as one PDF, into a new message of the default mail
+        program. The user writes and sends it there."""
+        if not self.pages:
+            messagebox.showinfo("E-mail", "Scan a page first.")
+            return
+        pages = list(self.pages)
+        path = os.path.join(tempfile.mkdtemp(prefix="canoscan-mail-"),
+                            time.strftime("scan-%Y%m%d-%H%M%S.pdf"))
+
+        def job(progress):
+            out = []
+            for n, p in enumerate(pages):
+                out.append((p.render(), p.dpi))
+                progress(100 * (n + 1) / (len(pages) + 1))
+            cs.save_pages(out, path)
+
+        def failed(err):
+            self.status.set("Could not open a new e-mail; the PDF is ready.")
+            messagebox.showinfo(
+                "E-mail", f"{err}\n\nThe pages are saved as a PDF instead. "
+                "Its folder opens now: attach the file to a message "
+                "yourself.")
+            subprocess.Popen(["explorer", "/select,", path])
+
+        def send():                    # returns when the message is closed
+            try:
+                scan_extras.mail_file(path, "Scan")
+            except scan_extras.ExtraError as e:
+                self.root.after(0, failed, e)
+
+        def done(_):
+            self.status.set("New e-mail opened with the pages attached as a "
+                            "PDF.")
+            threading.Thread(target=send, daemon=True).start()
+        self._work("Making a PDF for the e-mail...", job, done,
+                   failed="Could not make the PDF")
+
+    def open_page(self):
+        """Open the current page in Windows' default picture program."""
+        page = self._need_page()
+        if not page:
+            return
+        try:
+            scan_extras.open_in_app(page.render(), page.dpi)
+            self.status.set("Page opened in your picture program.")
+        except OSError as e:
+            messagebox.showerror("Open failed", str(e))
+
+
+def run(demo=False):
+    try:
+        import ctypes
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)   # sharp on HiDPI
+        # Its own taskbar button with the app's icon, not Python's.
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+            "CanoScan.LiDE.ScanWindow")
+    except Exception:
+        pass
+    root = tk.Tk()
+    ScannerApp(root, demo=demo)
+    root.mainloop()

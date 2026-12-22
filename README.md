@@ -1,0 +1,47 @@
+# CanoScan LiDE for Windows 11
+
+<img src="assets/canoscan.png" width="96" align="right" alt="">
+
+A scanning app for old Canon CanoScan LiDE flatbed scanners that have no
+64-bit Windows driver. It uses the WinUSB driver built into Windows and the
+open-source SANE scanner drivers, so nothing has to be downloaded or signed.
+
+Tested with the **LiDE 20** and the **LiDE 70**. Sixteen more models (LiDE
+25, 30, 35/40/50, 60, 80, 90, 100, 110, 120, 200, 210, 220, 600, 700F, N650U
+and N1220U) use the same drivers and are in the scanner list, untried.
+
+## What it does
+
+- Preview the glass, drag out the area to scan, and watch the scan appear
+  as the carriage moves
+- 75 to 1200 dpi in colour, gray or black & white, with time remaining and
+  a Stop button
+- Several pages into one PDF, or PNG / JPEG / TIFF
+- Split several photos on the glass into separate pages, straighten, crop,
+  rotate, brightness / contrast
+- Read text (Windows' own OCR), print, e-mail, open in another program
+- A Find button that picks the connected scanner, and an Install driver
+  button that puts WinUSB on it
+
+## Getting started
+
+1. Install [Python 3](https://www.python.org/downloads/) and Pillow:
+   `pip install pillow`
+2. Plug the scanner into a USB port on the back of the PC.
+3. Double-click `CanoScan.pyw` (or run `python canoscan.py`).
+4. Press **Install driver** once and approve the Windows prompt. This has to
+   be repeated if the scanner is moved to another USB port.
+5. Press **Preview**, pick the area, press **Scan**.
+
+`python canoscan.py --demo` opens the window with a simulated scanner.
+`python canoscan.py --help` lists the command-line options.
+
+## More
+
+[CLAUDE.md](CLAUDE.md) has the details: how it works, the supported
+scanners, installing the WinUSB driver by hand (with pictures), test
+results, USB troubleshooting and how the driver is rebuilt.
+
+The scanner driver in `sane/bin` is SANE's `scanimage` and its runtime
+libraries; their versions, licences and sources are listed in
+[sane/README.md](sane/README.md).

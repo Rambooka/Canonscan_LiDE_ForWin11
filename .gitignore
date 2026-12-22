@@ -1,0 +1,20 @@
+# Scans, logs and anything else the app writes while it runs
+Log/
+sane/home/
+sane/tmp/
+__pycache__/
+*.pyc
+.claude/
+
+# The build tree (a private Cygwin install, downloads, SANE and libusb
+# sources): about 1 GB, all of it re-creatable. Only the build script and
+# the patches are kept. See "Rebuilding the driver" in CLAUDE.md.
+_build/*
+!_build/patches/
+!_build/cygwin/
+_build/cygwin/*
+!_build/cygwin/home/
+_build/cygwin/home/*
+!_build/cygwin/home/build/
+_build/cygwin/home/build/*
+!_build/cygwin/home/build/build.sh
