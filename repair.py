@@ -57,13 +57,37 @@ def _cast_curves(img):
     return lo, hi, gamma
 
 
-def colour(img, restore=False, warmth=0, tint=0):
+def white_point(img, x, y, radius=6):
+    """Channel gains (r, g, b) that make the spot at (x, y) neutral gray,
+    for colour(balance=...). None if the spot is too dark to tell."""
+    if img.mode != "RGB":
+        return None
+    r = max(1, int(radius))
+    box = (max(0, int(x) - r), max(0, int(y) - r),
+           min(img.width, int(x) + r + 1), min(img.height, int(y) + r + 1))
+    if box[2] <= box[0] or box[3] <= box[1]:
+        return None
+    mean = np.asarray(img.crop(box), np.float32).reshape(-1, 3).mean(axis=0)
+    if mean.min() < 12:
+        return None
+    gray = float(mean @ np.array([0.299, 0.587, 0.114], np.float32))
+    return [round(float(v), 4) for v in np.clip(gray / mean, 0.4, 2.5)]
+
+
+def colour(img, restore=False, warmth=0, tint=0, balance=None):
     """Colour corrections for an RGB image; anything else comes back as is.
 
+    balance: channel gains from white_point(), applied first.
     restore: undo a colour cast (see _cast_curves).
     warmth:  -100 (bluer) .. 100 (more yellow-red).
     tint:    -100 (greener) .. 100 (more magenta)."""
-    if img.mode != "RGB" or not (restore or warmth or tint):
+    if img.mode != "RGB":
+        return img
+    if balance:
+        ramp = np.arange(256, dtype=np.float32)
+        img = img.point([v for c in range(3) for v in np.clip(
+            ramp * balance[c] + 0.5, 0, 255).astype(np.uint8).tolist()])
+    if not (restore or warmth or tint):
         return img
     x = np.arange(256, dtype=np.float32)
     lo, hi, gamma = _cast_curves(img) if restore else (
@@ -554,6 +578,223 @@ def remove_object(img, stroke, diameter, progress=None, simple=False):
     if progress:
         progress(100)
     return box, Image.fromarray(out, img.mode)
+
+
+# ------------------------------------------------------------- red eye ----
+
+def red_eye(img, x, y, radius):
+    """Take the red out of a pupil near (x, y): (box, patch) or None when
+    there is nothing red there. `radius` is how far around to look."""
+    if img.mode != "RGB":
+        return None
+    r = max(4, int(round(radius)))
+    box = (max(0, int(x) - r), max(0, int(y) - r),
+           min(img.width, int(x) + r + 1), min(img.height, int(y) + r + 1))
+    if box[2] - box[0] < 3 or box[3] - box[1] < 3:
+        return None
+    a = np.asarray(img.crop(box), np.float32)
+    red, rest = a[..., 0], (a[..., 1] + a[..., 2]) / 2
+    yy, xx = np.indices(red.shape)
+    inside = (xx - (x - box[0])) ** 2 + (yy - (y - box[1])) ** 2 <= r * r
+    hot = (red > 70) & (red > 1.6 * rest + 10) & inside
+    if cv2 is not None and hot.any():      # the red patch nearest the click
+        n, labels, stats, centres = cv2.connectedComponentsWithStats(
+            hot.view(np.uint8), connectivity=8)
+        big = [i for i in range(1, n) if stats[i, cv2.CC_STAT_AREA] >= 4]
+        if big:
+            best = min(big, key=lambda i: (
+                (centres[i][0] - (x - box[0])) ** 2
+                + (centres[i][1] - (y - box[1])) ** 2) ** 0.5
+                - stats[i, cv2.CC_STAT_AREA] ** 0.5)
+            hot = labels == best
+    if hot.sum() < 4:
+        return None
+    soft = np.asarray(Image.fromarray(hot.view(np.uint8) * 255, "L").filter(
+        ImageFilter.MaxFilter(3)).filter(ImageFilter.GaussianBlur(1)),
+        np.float32)[..., None] / 255
+    dark = np.repeat((rest * 0.9)[..., None], 3, axis=2)   # a dark pupil
+    out = a * (1 - soft) + dark * soft
+    return box, Image.fromarray(np.clip(out + 0.5, 0, 255).astype(np.uint8),
+                                "RGB")
+
+
+# ------------------------------------------- print dots, noise, documents ----
+
+SCREEN_SPIKE = 60     # how far a print screen stands out in the spectrum
+
+
+def screen_period(img):
+    """The spacing in pixels of a print screen (the dot pattern of
+    magazines and boxes) in a picture, or None if there is none."""
+    g = img.convert("L")
+    n = min(512, g.width, g.height) // 2 * 2
+    if n < 64:
+        return None
+    x0, y0 = (g.width - n) // 2, (g.height - n) // 2
+    a = np.asarray(g.crop((x0, y0, x0 + n, y0 + n)), np.float32)
+    a = (a - a.mean()) * np.outer(np.hanning(n), np.hanning(n))
+    power = np.abs(np.fft.fftshift(np.fft.fft2(a)))
+    fy, fx = np.indices(power.shape) - n // 2
+    ring = np.hypot(fx, fy).astype(np.intp)          # distance from centre
+    band = (ring > n / 16) & (ring < n / 1.9)
+    # A print screen is a few sharp spikes; ordinary detail is spread
+    # evenly round its ring. Compare each point with its ring's median.
+    order = np.argsort(ring.ravel(), kind="stable")
+    counts = np.bincount(ring.ravel())
+    typical = np.zeros(len(counts), np.float32)
+    start = 0
+    values = power.ravel()[order]
+    for i, c in enumerate(counts):
+        if c:
+            typical[i] = np.median(values[start:start + c])
+        start += c
+    spike = np.where(band, power / (typical[ring] + 1e-6), 0)
+    peak = int(np.argmax(spike))
+    if spike.flat[peak] < SCREEN_SPIKE:
+        return None
+    return float(n / max(1, ring.flat[peak]))
+
+
+def descreen(img, period=None, progress=None):
+    """Smooth away a print screen: (image, period) or (None, None) when the
+    picture has no such pattern. Blurs just enough to merge the dots, then
+    sharpens what is larger than them."""
+    if img.mode not in ("RGB", "L"):
+        img = img.convert("L" if img.mode == "1" else "RGB")
+    period = period or screen_period(img)
+    if not period:
+        return None, None
+    if progress:
+        progress(10)
+    out = img.filter(ImageFilter.GaussianBlur(0.55 * period))
+    if progress:
+        progress(60)
+    out = out.filter(ImageFilter.UnsharpMask(radius=1.5 * period, percent=90,
+                                             threshold=2))
+    if progress:
+        progress(100)
+    return out, period
+
+
+def denoise(img, strength=50, progress=None):
+    """Take out grain and sensor noise but keep edges."""
+    if img.mode not in ("RGB", "L"):
+        img = img.convert("L" if img.mode == "1" else "RGB")
+    strength = max(0, min(100, strength))
+    if cv2 is None:                        # a plain smoothing instead
+        soft = img.filter(ImageFilter.MedianFilter(3))
+        return Image.blend(img, soft, min(1.0, 0.3 + strength / 100))
+    h = 2 + strength / 100 * 12
+    out = img.copy()
+    band, pad = 768, 16
+    for top in range(0, img.height, band):
+        y0, y1 = max(0, top - pad), min(img.height, top + band + pad)
+        src = np.asarray(img.crop((0, y0, img.width, y1)))
+        if src.ndim == 3:
+            clean = cv2.fastNlMeansDenoisingColored(src, None, h, h, 5, 11)
+        else:
+            clean = cv2.fastNlMeansDenoising(src, None, h, 5, 11)
+        out.paste(Image.fromarray(clean[top - y0:top - y0 + band], img.mode),
+                  (0, top))
+        if progress:
+            progress(100 * min(img.height, top + band) / img.height)
+    return out
+
+
+def _paper(img, dpi):
+    """The colour of the bare paper at every pixel of a document: the
+    brightest thing around, smoothed (text and lines are darker and small)."""
+    f = max(1, int(round(dpi / 40)))
+    small = img.resize((max(8, img.width // f), max(8, img.height // f)),
+                       Image.BOX)
+    small = small.filter(ImageFilter.MaxFilter(7)).filter(
+        ImageFilter.GaussianBlur(5))
+    return small.resize(img.size, Image.BILINEAR)
+
+
+def clean_document(img, strength=50, dpi=300, progress=None):
+    """Make the paper of a document white and even: takes out a gray or
+    yellow background, shadows near the edges and print showing through
+    from the other side. `strength` 0..100: how light something must be to
+    count as paper."""
+    if img.mode not in ("RGB", "L"):
+        img = img.convert("L" if img.mode == "1" else "RGB")
+    strength = max(0, min(100, strength))
+    high = 1 - 0.003 * strength            # this share of paper white = white
+    low = 0.0008 * strength
+    out = img.copy()
+    paper = _paper(img, dpi)
+    band = 1024
+    for top in range(0, img.height, band):
+        box = (0, top, img.width, min(img.height, top + band))
+        a = np.asarray(img.crop(box), np.float32)
+        p = np.maximum(np.asarray(paper.crop(box), np.float32), 16)
+        v = (a / p - low) / (high - low)
+        out.paste(Image.fromarray(np.clip(v * 255 + 0.5, 0, 255).astype(
+            np.uint8), img.mode), (0, top))
+        if progress:
+            progress(100 * box[3] / img.height)
+    return out
+
+
+def is_blank(img, dpi=300):
+    """True for a page with nothing on it (a blank back side)."""
+    g = img.convert("L")
+    g.thumbnail((1000, 1000))
+    f = max(g.size) / max(img.size)
+    mx, my = int(g.width * 0.04), int(g.height * 0.04)   # edges cast shadows
+    g = g.crop((mx, my, g.width - mx, g.height - my))
+    a = np.asarray(g, np.float32) / np.maximum(
+        np.asarray(_paper(g, max(40, dpi * f)), np.float32), 16)
+    return float((a < 0.72).mean()) < 0.0012
+
+
+def remove_punch_holes(img, dpi=300):
+    """Paint over punch holes near the page edges: (image, how many).
+
+    Looks for round dark spots 4 to 8.5 mm across within 30 mm of an edge
+    (holes show the dark under the lid). Needs OpenCV."""
+    if cv2 is None:
+        raise RepairError(
+            "Removing punch holes needs the OpenCV package.\n\n"
+            "Run setup.bat, or: pip install opencv-python-headless")
+    if img.mode not in ("RGB", "L"):
+        img = img.convert("L" if img.mode == "1" else "RGB")
+    gray = np.asarray(img.convert("L"))
+    level = float(np.median(gray))
+    if level < 150:                        # a photo, not a sheet of paper
+        return img, 0
+    dark = (gray < level - 45).astype(np.uint8)
+    dark = cv2.morphologyEx(dark, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    n, labels, stats, centres = cv2.connectedComponentsWithStats(dark, 8)
+    lo, hi = 4.0 / 25.4 * dpi, 8.5 / 25.4 * dpi
+    edge = 30 / 25.4 * dpi
+    out = img.copy()
+    draw = ImageDraw.Draw(out)
+    count = 0
+    for i in range(1, n):
+        x, y, w, h, area = stats[i]
+        if not (lo <= w <= hi and lo <= h <= hi and 0.75 <= w / h <= 1.33):
+            continue
+        if area < 0.72 * math.pi / 4 * w * h:
+            continue                       # not a filled round spot
+        cx, cy = centres[i]
+        if min(cx, cy, img.width - cx, img.height - cy) > edge:
+            continue
+        grow = 0.18 * max(w, h) + 2
+        ring = (max(0, int(x - 2 * grow)), max(0, int(y - 2 * grow)),
+                min(img.width, int(x + w + 2 * grow)),
+                min(img.height, int(y + h + 2 * grow)))
+        around = np.asarray(img.crop(ring)).reshape(
+            -1, len(img.getbands())).astype(np.float32)
+        light = around[around.mean(axis=1) > level - 25]
+        if len(light) < 20:
+            continue
+        fill = tuple(int(v) for v in np.median(light, axis=0))
+        draw.ellipse((x - grow, y - grow, x + w + grow, y + h + grow),
+                     fill=fill if len(fill) > 1 else fill[0])
+        count += 1
+    return out, count
 
 
 def to_image_point(x, y, size, angle):

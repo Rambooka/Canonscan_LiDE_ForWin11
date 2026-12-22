@@ -13,7 +13,7 @@ import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
-from PIL import Image, ImageEnhance, ImageTk
+from PIL import Image, ImageEnhance, ImageOps, ImageTk
 
 import canoscan as cs
 import scan_extras
@@ -382,7 +382,9 @@ class ScannerApp:
         fix_tab = frame(nb, padding=(0, 4, 0, 0))
         nb.add(scan_tab, text="Scan")
         nb.add(adj_tab, text="Adjust")
+        clean_tab = frame(nb, padding=(0, 4, 0, 0))
         nb.add(fix_tab, text="Repair")
+        nb.add(clean_tab, text="Clean")
 
         # ---- Scan tab ----
         head(scan_tab, "Document type", top=6)
@@ -495,6 +497,16 @@ class ScannerApp:
                              ("Apply to all", self.adjust_all)), pady=(6, 0))
 
         # ---- Repair tab ----
+        # One tool at a time works on the page with the mouse:
+        # "" none, "brush" paint over an object, "redeye", "picker".
+        self.tool_v = tk.StringVar(value="")
+
+        def tool(parent, text, name, pady=(0, 0)):
+            ttk.Checkbutton(parent, text=text, variable=self.tool_v,
+                            onvalue=name, offvalue="",
+                            style="Side.TCheckbutton",
+                            command=self._on_tool).pack(anchor="w", pady=pady)
+
         head(fix_tab, "Colour", top=6)
         self.restore_v = tk.BooleanVar(value=False)
         self.restore_cb = ttk.Checkbutton(
@@ -506,6 +518,7 @@ class ScannerApp:
             self.adj_w[key] = slider(
                 fix_tab, label, lo, hi, 0,
                 lambda v, k=key: self._on_slider(k, v))
+        tool(fix_tab, "Click something white or gray", "picker")
 
         head(fix_tab, "Dust and scratches")
         self.dust_w = slider(fix_tab, "Strength", 0, 100, 50,
@@ -519,20 +532,36 @@ class ScannerApp:
         button(fix_tab, "Remove dust and scratches", self.remove_dust).pack(
             fill="x")
 
-        head(fix_tab, "Remove an object")
+        head(fix_tab, "Retouch with the mouse")
         self.brush_w = slider(fix_tab, "Brush mm", 1, 30, 5,
                               lambda v: (self.brush_w[1].configure(
                                   text=str(int(round(v)))),
                                   self._brush_ring()))
-        self.brush_v = tk.BooleanVar(value=False)
-        ttk.Checkbutton(fix_tab, text="Paint over what to remove",
-                        variable=self.brush_v, style="Side.TCheckbutton",
-                        command=self._on_brush).pack(anchor="w")
-        ttk.Label(fix_tab, text="Paint over it on the page with the mouse; "
-                  "it is filled in from its surroundings when you let go.",
-                  style="Muted.TLabel", wraplength=260, justify="left").pack(
-            anchor="w", pady=(2, 8))
+        tool(fix_tab, "Paint over an object to remove it", "brush")
+        tool(fix_tab, "Fix red eyes (click each eye)", "redeye",
+             pady=(2, 8))
         button(fix_tab, "Undo last repair", self.undo_repair).pack(fill="x")
+
+        # ---- Clean tab ----
+        head(clean_tab, "Printed pictures", top=6)
+        button(clean_tab, "Remove print dots", self.descreen_page).pack(
+            fill="x")
+        head(clean_tab, "Noise")
+        self.noise_w = slider(clean_tab, "Strength", 0, 100, 50,
+                              lambda v: self.noise_w[1].configure(
+                                  text=str(int(round(v)))))
+        button(clean_tab, "Reduce noise", self.denoise_page).pack(
+            fill="x", pady=(4, 0))
+        head(clean_tab, "Documents")
+        self.paper_w = slider(clean_tab, "Strength", 0, 100, 50,
+                              lambda v: self.paper_w[1].configure(
+                                  text=str(int(round(v)))))
+        button(clean_tab, "Whiten paper, remove show-through",
+               self.clean_page).pack(fill="x", pady=(4, 6))
+        button(clean_tab, "Remove punch holes", self.punch_page).pack(
+            fill="x")
+        frame(clean_tab, height=14).pack()
+        button(clean_tab, "Undo last repair", self.undo_repair).pack(fill="x")
 
         # ---- right side: view switch, canvas, page strip, status line ----
         bottom = ttk.Frame(main, padding=(12, 6, 12, 8))
@@ -639,7 +668,7 @@ class ScannerApp:
     # ---- page view ----
     def _draw_page(self):
         c = self.canvas
-        c.configure(cursor="crosshair" if self.brush_v.get() else "arrow")
+        c.configure(cursor="crosshair" if self.tool_v.get() else "arrow")
         cw, ch = c.winfo_width(), c.winfo_height()
         page = self.pages[self.current]
         first = self._comparing            # show the scan as it came
@@ -680,8 +709,7 @@ class ScannerApp:
             "colour" if page.img.mode == "RGB" else "gray")
         note = "  \u00b7  the scan as it came" if first else (
             f"  \u00b7  {round(scale * 100)}%" if self.zoom > 1 else "")
-        self.caption.set(f"Page {self.current + 1} of {len(self.pages)}  \u00b7  "
-                         f"{w} x {h} px  \u00b7  {page.dpi} dpi  \u00b7  {kind}"
+        self.caption.set(f"{w} x {h} px  \u00b7  {page.dpi} dpi  \u00b7  {kind}"
                          + note)
 
     # ---- zoom, pan, compare (page view) ----
@@ -1000,10 +1028,15 @@ class ScannerApp:
         return None
 
     # ---- painting over something on the page (Repair tab) ----
+    def _tool(self):
+        """The mouse tool in use on the page, or "" (see tool_v)."""
+        if (self.view == "page" and self.pages and not self.busy
+                and self._page_geo is not None):
+            return self.tool_v.get()
+        return ""
+
     def _brushing(self):
-        return (self.view == "page" and bool(self.pages)
-                and self.brush_v.get() and not self.busy
-                and self._page_geo is not None)
+        return self._tool() == "brush"
 
     def _brush_px(self):
         """Brush width in pixels of the page."""
@@ -1015,7 +1048,7 @@ class ScannerApp:
         """The circle that shows the brush under the mouse (None: hide it)."""
         c = self.canvas
         c.delete("brush_ring")
-        if e is None or not self._brushing():
+        if e is None or self._tool() not in ("brush", "redeye"):
             return
         r = self._brush_px() * self._page_geo[2] / 2
         c.create_oval(e.x - r, e.y - r, e.x + r, e.y + r, outline="#000000",
@@ -1023,19 +1056,82 @@ class ScannerApp:
         c.create_oval(e.x - r, e.y - r, e.x + r, e.y + r, outline="#ffffff",
                       width=1, tags="brush_ring")
 
-    def _on_brush(self):
-        if self.brush_v.get():
-            if self._need_page() is None:
-                self.brush_v.set(False)
+    def _on_tool(self):
+        name = self.tool_v.get()
+        if name:
+            page = self._need_page()
+            if page is None:
+                self.tool_v.set("")
+                return
+            if name != "brush" and (page.img.mode != "RGB" or page.bw):
+                self.tool_v.set("")
+                self.status.set("That needs a colour page.")
                 return
             if self.view != "page":
                 self.set_view("page")
-            self.status.set("Paint over what should go, then let go of the "
-                            "mouse button.")
+            self.status.set({
+                "brush": "Paint over what should go, then let go of the "
+                         "mouse button.",
+                "redeye": "Click each red eye. The circle shows how far "
+                          "around the click it looks.",
+                "picker": "Click something that should be white or gray.",
+            }[name])
         if self.view == "page":
-            self.canvas.configure(
-                cursor="crosshair" if self.brush_v.get() else "arrow")
+            self.canvas.configure(cursor="crosshair" if name else "arrow")
         self._brush_ring()
+
+    def _page_point(self, e):
+        """The pixel of the stored page under a canvas event."""
+        import repair
+        x0, y0, scale = self._page_geo
+        page = self._page()
+        return repair.to_image_point((e.x - x0) / scale, (e.y - y0) / scale,
+                                     page.img.size, page.adj["angle"])
+
+    def _click_tool(self, e):
+        """Red eye and white point: one click on the page."""
+        page, name = self._page(), self._tool()
+        try:
+            import repair
+        except ImportError as err:
+            self.tool_v.set("")
+            self._on_tool()
+            messagebox.showerror("Repair", "This needs the numpy package "
+                                 f"({err}).\n\nRun setup.bat.")
+            return
+        x, y = self._page_point(e)
+        if not (0 <= x < page.img.width and 0 <= y < page.img.height):
+            self.status.set("That was outside the page.")
+            return
+        if name == "redeye":
+            found = repair.red_eye(page.img, x, y, self._brush_px() / 2)
+            if found is None:
+                self.status.set("No red eye found there. Click on the red, "
+                                "or make the brush bigger.")
+                return
+            page.patch(*found)
+            self._page_changed(page, pixels=True)
+            self.status.set("Red eye fixed. Click the next one, or untick "
+                            "the tool when done.")
+        else:
+            img = page.img
+            if page.adj.get("invert"):     # pick from what is shown
+                img = ImageOps.invert(img.crop((
+                    max(0, int(x) - 12), max(0, int(y) - 12),
+                    int(x) + 13, int(y) + 13)))
+                x, y = min(x, 12), min(y, 12)
+            gains = repair.white_point(img, x, y,
+                                       max(2, round(page.dpi / 100)))
+            if gains is None:
+                self.status.set("That spot is too dark to go by. Click "
+                                "something lighter.")
+                return
+            page.adj["balance"] = gains
+            self.tool_v.set("")
+            self._on_tool()
+            self._page_changed(page)
+            self.status.set("Colours balanced on that spot. Reset on the "
+                            "Adjust tab takes it back.")
 
     def _brush_paint(self, e):
         c = self.canvas
@@ -1055,8 +1151,8 @@ class ScannerApp:
         import repair
         if repair.cv2 is None:
             self.canvas.delete("brush_paint")
-            self.brush_v.set(False)
-            self._on_brush()
+            self.tool_v.set("")
+            self._on_tool()
             self.status.set("Nothing was removed.")
             messagebox.showerror(
                 "Remove an object", "Removing objects needs the OpenCV "
@@ -1081,7 +1177,7 @@ class ScannerApp:
         def done(found):
             if self.view == "page":
                 self.canvas.configure(
-                    cursor="crosshair" if self.brush_v.get() else "arrow")
+                    cursor="crosshair" if self.tool_v.get() else "arrow")
             if isinstance(found, Exception):
                 self.canvas.delete("brush_paint")
                 self.status.set("Nothing was removed.")
@@ -1102,7 +1198,7 @@ class ScannerApp:
                    failed="Removing the object failed")
 
     def _on_hover(self, e):
-        if self._brushing():
+        if self._tool():
             self._brush_ring(e)
         elif self._glass_ready() and not self.drag:
             self.canvas.configure(cursor=CURSORS[self._hit(e)])
@@ -1112,6 +1208,9 @@ class ScannerApp:
         if self._brushing():
             self._stroke = []
             self._brush_paint(e)
+            return
+        if self._tool():
+            self._click_tool(e)
             return
         if self.view == "page":
             self._pan_start(e)
@@ -1129,6 +1228,8 @@ class ScannerApp:
         if self._stroke is not None:
             if self._brushing():
                 self._brush_paint(e)
+            return
+        if self._tool():
             return
         if self.view == "page":
             self._pan_move(e)
@@ -1586,6 +1687,75 @@ class ScannerApp:
                             "of the page).")
         self._work("Looking for dust and scratches...", job, done,
                    failed="Dust removal failed")
+
+    def _repair_job(self, title, message, work):
+        """Run work(repair, image, page, progress) -> (new image or None,
+        what to tell the user) in the background and put the result on the
+        page, so that Undo takes it back."""
+        page = self._need_page()
+        if not page:
+            return
+        try:
+            import repair
+        except ImportError as e:           # numpy is not installed
+            messagebox.showerror(title, f"This needs the numpy package ({e})."
+                                 "\n\nRun setup.bat, or: pip install numpy")
+            return
+        if page.img.mode not in ("L", "RGB"):
+            page.img = page.img.convert("L" if page.img.mode == "1" else "RGB")
+        img = page.img
+
+        def job(progress):
+            return work(repair, img, page, progress)
+
+        def done(result):
+            new, note = result
+            if page not in self.pages or page.img is not img:
+                return                     # the page changed meanwhile
+            if new is not None:
+                page.remember("image", img, page.adj["angle"])
+                page.img = new
+                self._page_changed(page, pixels=True)
+            self.status.set(note)
+        self._work(message, job, done, failed=title + " failed")
+
+    def descreen_page(self):
+        def work(repair, img, page, progress):
+            new, period = repair.descreen(img, progress=progress)
+            if new is None:
+                return None, ("No print dots found: this does not look like "
+                              "a printed picture.")
+            return new, (f"Print dots removed (they were {period:.1f} "
+                         "pixels apart).")
+        self._repair_job("Remove print dots", "Removing print dots...", work)
+
+    def denoise_page(self):
+        strength = int(round(self.noise_w[0].get()))
+
+        def work(repair, img, page, progress):
+            return repair.denoise(img, strength, progress), "Noise reduced."
+        self._repair_job("Reduce noise", "Reducing noise...", work)
+
+    def clean_page(self):
+        strength = int(round(self.paper_w[0].get()))
+
+        def work(repair, img, page, progress):
+            return (repair.clean_document(img, strength, page.dpi, progress),
+                    "Paper whitened.")
+        self._repair_job("Whiten paper", "Whitening the paper...", work)
+
+    def punch_page(self):
+        def work(repair, img, page, progress):
+            try:
+                new, count = repair.remove_punch_holes(img, page.dpi)
+            except repair.RepairError as e:
+                return None, str(e).splitlines()[0]
+            if not count:
+                return None, "No punch holes found near the page edges."
+            return new, (f"{count} punch hole{'s' if count != 1 else ''} "
+                         "removed.")
+        self._repair_job("Remove punch holes", "Looking for punch holes...",
+                         work)
 
     def undo_repair(self):
         page = self._need_page()

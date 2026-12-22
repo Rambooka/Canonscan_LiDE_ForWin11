@@ -959,7 +959,7 @@ def save_pages(pages, path):
 
 ADJ_DEFAULT = {"brightness": 0, "contrast": 0, "saturation": 0, "sharpen": 0,
                "angle": 0.0, "auto": False, "invert": False,
-               "restore": False, "warmth": 0, "tint": 0,
+               "restore": False, "warmth": 0, "tint": 0, "balance": None,
                "threshold": BW_THRESHOLD}
 
 
@@ -1176,11 +1176,11 @@ def apply_adjust(img, adj, bw=False):
     if adj.get("invert"):                  # negative colours
         img = ImageOps.invert(img)
     if img.mode == "RGB" and (adj.get("restore") or adj.get("warmth")
-                              or adj.get("tint")):
+                              or adj.get("tint") or adj.get("balance")):
         try:                               # needs numpy
             import repair
             img = repair.colour(img, adj.get("restore"), adj.get("warmth", 0),
-                                adj.get("tint", 0))
+                                adj.get("tint", 0), adj.get("balance"))
         except ImportError:
             pass
     if adj.get("auto"):
