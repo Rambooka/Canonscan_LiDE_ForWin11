@@ -28,7 +28,8 @@ There is no kernel driver. The stack is:
 | `canoscan_gui.py` | The window (`ScannerApp`, `Page`) |
 | `CanoScan.pyw` | Double-click launcher (no console window), with the system's Python |
 | `CanoScan.bat` | The same, but with the `.venv` environment when `setup.bat` has made one |
-| `requirements.txt`, `setup.bat` | The Python packages the app needs (Pillow, numpy), and a script that creates `.venv` and installs them |
+| `requirements.txt`, `setup.bat` | The Python packages the app needs (Pillow, numpy, and OpenCV for removing objects), and a script that creates `.venv` and installs them |
+| `repair.py` | Photo repairs on the **Repair** tab: colour cast, dust and scratches, removing an object (`--fix-colour`, `--dust`) |
 | `stitch.py` | Joins overlapping scans of a large original into one picture (the **Stitch pages into one** button, `--stitch`) |
 | `scanner_models.py` | The list of supported scanners: USB id, name, SANE backend |
 | `scan_extras.py` | Read text (Windows' own OCR), new e-mail with the pages attached, open a page in another program |
@@ -113,7 +114,7 @@ driver** button does every connected supported scanner in one go).
 ## Running
 
 ```powershell
-.\setup.bat                        # once: make .venv and install Pillow and numpy into it
+.\setup.bat                        # once: make .venv and install Pillow, numpy and OpenCV into it
 .\CanoScan.bat                     # the window, using .venv if it exists
 python canoscan.py                 # GUI
 python canoscan.py --demo          # GUI with a simulated scanner (no hardware)
@@ -125,12 +126,14 @@ python canoscan.py --out photos.png --split --straighten   # one file per item o
 python canoscan.py --out page.pdf --autocrop               # crop to what lies on the glass
 python canoscan.py --out poster.png --pages 4 --stitch     # a large original scanned in 4 overlapping parts
 python canoscan.py --out neg.png --negative                # inverted colours
+python canoscan.py --out old.png --fix-colour --dust        # restore a faded photo, remove dust and scratches
 python canoscan.py --debug ...     # also write a full driver trace per scan to Log/
 python winusb_setup.py --check     # which driver the scanner has now, and what would be installed
 python winusb_setup.py --install   # install WinUSB for the scanner (asks for administrator rights)
 ```
 
-Needs Python 3 with Pillow, and numpy for stitching (`requirements.txt`).
+Needs Python 3 with Pillow; numpy for stitching and repairs; OpenCV
+(`opencv-python-headless`) for removing objects (`requirements.txt`).
 Tkinter ships with Python.
 
 ## Things to know before changing code
@@ -219,6 +222,26 @@ Tkinter ships with Python.
   up to 2.3 degrees, upside down and a quarter turn: the angles came back
   exact and the joins are not visible. Not tested with a real original
   moved by hand between scans.
+- **Repairs** (`repair.py`, the Repair tab):
+  - *Fix faded or red-tinted colours*, Warmth and Tint are per-page
+    adjustments (`adj["restore"]`, `"warmth"`, `"tint"`) applied in
+    `apply_adjust` right after Negative, so Reset undoes them and the scan
+    is kept. The fix gives each channel its own black and white point and
+    bends the midtones until near-gray areas are gray. It also brightens a
+    good scan a little; it is a checkbox, not a default.
+  - *Remove dust and scratches* changes the page itself. It takes what is
+    small (up to about 0.6 mm), stands out from its surroundings and lies
+    alone. Crowds of specks (print screen dots, grain) and long thin dark
+    lines (outlines, letters) are left alone; "Also dark lines" takes a hair.
+    A full stop looks like a speck, so it suits photos, not text. The crowd
+    and line checks need OpenCV; without it more of the picture is touched.
+  - *Paint over what to remove* fills the painted area from its surroundings
+    (OpenCV's `inpaint`) when the mouse button is let go. Good for small
+    things on a plain or softly changing background; where the object
+    touches other detail, or the background has a pattern, it smears.
+    Without OpenCV this one shows a message and does nothing.
+  - *Undo last repair* takes back dust removal, each brush stroke, and
+    crop / rotate / flip, per page (`Page.undo`, up to 40 steps or 600 MB).
 - **Negative** is a per-page adjustment (`adj["invert"]`), applied first in
   `apply_adjust()`, so it is undone by Reset like the others. It inverts
   the colours; it does not remove the orange mask of colour film negatives

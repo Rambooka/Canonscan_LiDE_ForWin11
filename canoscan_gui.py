@@ -39,6 +39,11 @@ SLIDERS = (("Brightness", "brightness", -100, 100),
            ("Sharpen", "sharpen", 0, 100),
            ("Angle", "angle", -10, 10),
            ("Threshold", "threshold", 40, 220))
+REPAIR_SLIDERS = (("Warmth", "warmth", -100, 100),
+                  ("Tint", "tint", -100, 100))
+COLOUR_KEYS = ("saturation", "warmth", "tint")   # only for colour pages
+UNDO_BYTES = 600e6        # how much picture data Undo may hold on to per page
+BRUSH = "#ff3b6b"
 SAVE_TYPES = [("PDF document (all pages)", "*.pdf"), ("PNG image", "*.png"),
               ("JPEG image", "*.jpg"), ("TIFF image (all pages)", "*.tif")]
 SETTINGS_FILE = cs.SANE_ROOT / "home" / "settings.json"
@@ -63,6 +68,29 @@ class Page:
         self.thumb = None          # strip thumbnail (PhotoImage)
         self.stale = True          # thumbnail needs redrawing
         self.base = None           # (max_side, downscaled original)
+        self.undo = []             # what Undo puts back, oldest first
+
+    def remember(self, *entry):
+        """Note how to take back a change to the pixels, before making it:
+        ("image", old image, old angle) or ("patch", box, old pixels)."""
+        self.undo.append(entry)
+        held = lambda: sum(im.width * im.height * len(im.getbands())
+                           for im in (e[1] if e[0] == "image" else e[2]
+                                      for e in self.undo))
+        while len(self.undo) > 1 and (len(self.undo) > 40
+                                      or held() > UNDO_BYTES):
+            del self.undo[0]
+
+    def undo_last(self):
+        if not self.undo:
+            return False
+        entry = self.undo.pop()
+        if entry[0] == "image":
+            self.img, self.adj["angle"] = entry[1], entry[2]
+        else:
+            self.img.paste(entry[2], entry[1][:2])
+        self.changed(pixels=True)
+        return True
 
     def changed(self, pixels=False):
         self.stale = True          # keep the old one on screen until then
@@ -95,6 +123,8 @@ class ScannerApp:
         self.busy = False
         self.drag = None
         self._syncing = False
+        self._page_geo = None      # where the page is drawn (see _draw_page)
+        self._stroke = None        # brush path being painted, canvas px
         self._jobs = {}
         self._photo = None
         self._live = None              # (area mm, picture, fraction) of the
@@ -311,8 +341,10 @@ class ScannerApp:
         self.nb = nb
         scan_tab = frame(nb, padding=(0, 4, 0, 0))
         adj_tab = frame(nb, padding=(0, 4, 0, 0))
+        fix_tab = frame(nb, padding=(0, 4, 0, 0))
         nb.add(scan_tab, text="Scan")
         nb.add(adj_tab, text="Adjust")
+        nb.add(fix_tab, text="Repair")
 
         # ---- Scan tab ----
         head(scan_tab, "Document type", top=6)
@@ -387,19 +419,25 @@ class ScannerApp:
         ttk.Label(adj_tab, textvariable=self.adj_hint, style="Muted.TLabel",
                   wraplength=260, justify="left").pack(anchor="w", pady=(6, 6))
         self.adj_w = {}
-        for label, key, lo, hi in SLIDERS:
-            row = frame(adj_tab)
+
+        def slider(parent, label, lo, hi, start, cmd):
+            row = frame(parent)
             row.pack(fill="x", pady=3)
             ttk.Label(row, text=label, style="Side.TLabel", width=10).pack(
                 side="left")
-            val = ttk.Label(row, text="0", style="Muted.TLabel", width=5,
-                            anchor="e")
+            val = ttk.Label(row, text=str(start), style="Muted.TLabel",
+                            width=5, anchor="e")
             val.pack(side="right")
-            var = tk.DoubleVar(value=0)
+            var = tk.DoubleVar(value=start)
             sc = ttk.Scale(row, from_=lo, to=hi, variable=var,
-                           command=lambda v, k=key: self._on_slider(k, float(v)))
+                           command=lambda v: cmd(float(v)))
             sc.pack(side="left", fill="x", expand=True, padx=(4, 4))
-            self.adj_w[key] = (var, val, sc)
+            return var, val, sc
+
+        for label, key, lo, hi in SLIDERS:
+            self.adj_w[key] = slider(
+                adj_tab, label, lo, hi, 0,
+                lambda v, k=key: self._on_slider(k, v))
         self.auto_v = tk.BooleanVar(value=False)
         self.auto_cb = ttk.Checkbutton(
             adj_tab, text="Auto tone (stretch levels)", variable=self.auto_v,
@@ -417,6 +455,46 @@ class ScannerApp:
                              ("Flip", self.flip_page)), pady=(6, 0))
         button_row(adj_tab, (("Reset", self.reset_adjust),
                              ("Apply to all", self.adjust_all)), pady=(6, 0))
+
+        # ---- Repair tab ----
+        head(fix_tab, "Colour", top=6)
+        self.restore_v = tk.BooleanVar(value=False)
+        self.restore_cb = ttk.Checkbutton(
+            fix_tab, text="Fix faded or red-tinted colours",
+            variable=self.restore_v, style="Side.TCheckbutton",
+            command=self._on_restore)
+        self.restore_cb.pack(anchor="w", pady=(0, 2))
+        for label, key, lo, hi in REPAIR_SLIDERS:
+            self.adj_w[key] = slider(
+                fix_tab, label, lo, hi, 0,
+                lambda v, k=key: self._on_slider(k, v))
+
+        head(fix_tab, "Dust and scratches")
+        self.dust_w = slider(fix_tab, "Strength", 0, 100, 50,
+                             lambda v: self.dust_w[1].configure(
+                                 text=str(int(round(v)))))
+        self.dust_lines_v = tk.BooleanVar(value=False)
+        ttk.Checkbutton(fix_tab, text="Also dark lines (a hair)",
+                        variable=self.dust_lines_v,
+                        style="Side.TCheckbutton").pack(anchor="w",
+                                                        pady=(0, 6))
+        button(fix_tab, "Remove dust and scratches", self.remove_dust).pack(
+            fill="x")
+
+        head(fix_tab, "Remove an object")
+        self.brush_w = slider(fix_tab, "Brush mm", 1, 30, 5,
+                              lambda v: (self.brush_w[1].configure(
+                                  text=str(int(round(v)))),
+                                  self._brush_ring()))
+        self.brush_v = tk.BooleanVar(value=False)
+        ttk.Checkbutton(fix_tab, text="Paint over what to remove",
+                        variable=self.brush_v, style="Side.TCheckbutton",
+                        command=self._on_brush).pack(anchor="w")
+        ttk.Label(fix_tab, text="Paint over it on the page with the mouse; "
+                  "it is filled in from its surroundings when you let go.",
+                  style="Muted.TLabel", wraplength=260, justify="left").pack(
+            anchor="w", pady=(2, 8))
+        button(fix_tab, "Undo last repair", self.undo_repair).pack(fill="x")
 
         # ---- right side: view switch, canvas, page strip, status line ----
         bottom = ttk.Frame(main, padding=(12, 6, 12, 8))
@@ -459,6 +537,7 @@ class ScannerApp:
         self.canvas.bind("<ButtonPress-1>", self._on_press)
         self.canvas.bind("<B1-Motion>", self._on_drag)
         self.canvas.bind("<ButtonRelease-1>", self._on_release)
+        self.canvas.bind("<Leave>", lambda e: self._brush_ring())
         self._mark_view()
 
     def _later(self, name, ms, fn):
@@ -499,7 +578,7 @@ class ScannerApp:
     # ---- page view ----
     def _draw_page(self):
         c = self.canvas
-        c.configure(cursor="arrow")
+        c.configure(cursor="crosshair" if self.brush_v.get() else "arrow")
         cw, ch = c.winfo_width(), c.winfo_height()
         page = self.pages[self.current]
         side = max(64, max(cw, ch) - 2 * self.pad)
@@ -511,6 +590,10 @@ class ScannerApp:
         c.delete("all")
         c.create_image(cw // 2, ch // 2, image=self._photo)
         w, h = page.img.size
+        # where the page is on the canvas: left, top, screen px per page px
+        self._page_geo = (cw // 2 - img.width / 2, ch // 2 - img.height / 2,
+                          img.width / w)
+        self._stroke = None
         kind = "black & white" if page.bw else (
             "colour" if page.img.mode == "RGB" else "gray")
         self.caption.set(f"Page {self.current + 1} of {len(self.pages)}  \u00b7  "
@@ -773,11 +856,101 @@ class ScannerApp:
             return "move"
         return None
 
+    # ---- painting over something on the page (Repair tab) ----
+    def _brushing(self):
+        return (self.view == "page" and bool(self.pages)
+                and self.brush_v.get() and not self.busy
+                and self._page_geo is not None)
+
+    def _brush_px(self):
+        """Brush width in pixels of the page."""
+        page = self._page()
+        mm = int(round(self.brush_w[0].get()))
+        return max(2.0, mm / 25.4 * page.dpi)
+
+    def _brush_ring(self, e=None):
+        """The circle that shows the brush under the mouse (None: hide it)."""
+        c = self.canvas
+        c.delete("brush_ring")
+        if e is None or not self._brushing():
+            return
+        r = self._brush_px() * self._page_geo[2] / 2
+        c.create_oval(e.x - r, e.y - r, e.x + r, e.y + r, outline="#000000",
+                      width=3, tags="brush_ring")
+        c.create_oval(e.x - r, e.y - r, e.x + r, e.y + r, outline="#ffffff",
+                      width=1, tags="brush_ring")
+
+    def _on_brush(self):
+        if self.brush_v.get():
+            if self._need_page() is None:
+                self.brush_v.set(False)
+                return
+            if self.view != "page":
+                self.set_view("page")
+            self.status.set("Paint over what should go, then let go of the "
+                            "mouse button.")
+        if self.view == "page":
+            self.canvas.configure(
+                cursor="crosshair" if self.brush_v.get() else "arrow")
+        self._brush_ring()
+
+    def _brush_paint(self, e):
+        c = self.canvas
+        self._stroke.append((e.x, e.y))
+        width = max(2, self._brush_px() * self._page_geo[2])
+        pts = self._stroke[-2:] if len(self._stroke) > 1 else [(e.x, e.y)] * 2
+        c.create_line(*pts[0], *pts[1], width=width, fill=BRUSH,
+                      capstyle="round", stipple="gray50", tags="brush_paint")
+        self._brush_ring(e)
+
+    def _brush_apply(self):
+        stroke, self._stroke = self._stroke, None
+        page = self._page()
+        if not stroke or page is None:
+            return
+        x0, y0, scale = self._page_geo
+        import repair
+        path = [repair.to_image_point((x - x0) / scale, (y - y0) / scale,
+                                      page.img.size, page.adj["angle"])
+                for x, y in stroke]
+        self.status.set("Filling in...")
+        self.canvas.configure(cursor="watch")
+        self.root.update_idletasks()
+        try:
+            if page.img.mode not in ("L", "RGB"):
+                page.img = page.img.convert(
+                    "L" if page.img.mode == "1" else "RGB")
+            found = repair.remove_object(page.img, path, self._brush_px())
+        except repair.RepairError as err:
+            self.canvas.delete("brush_paint")
+            self.canvas.configure(cursor="crosshair")
+            self.brush_v.set(False)
+            self._on_brush()
+            self.status.set("Nothing was removed.")
+            messagebox.showerror("Remove an object", str(err))
+            return
+        self.canvas.configure(cursor="crosshair")
+        if found is None:
+            self.canvas.delete("brush_paint")
+            self.status.set("That was outside the page.")
+            return
+        box, patch = found
+        page.remember("patch", box, page.img.crop(box))
+        page.img.paste(patch, box[:2])
+        self._page_changed(page, pixels=True)
+        self.status.set("Removed. Not right? Press \"Undo last repair\".")
+
     def _on_hover(self, e):
-        if self._glass_ready() and not self.drag:
+        if self._brushing():
+            self._brush_ring(e)
+        elif self._glass_ready() and not self.drag:
             self.canvas.configure(cursor=CURSORS[self._hit(e)])
 
     def _on_press(self, e):
+        if self._brushing():
+            self._stroke = []
+            self._brush_paint(e)
+            return
         if self.busy or not self._glass_ready():
             return
         kind = self._hit(e) or "new"
@@ -788,6 +961,10 @@ class ScannerApp:
         self.drag = (kind, mx, my, list(self.sel))
 
     def _on_drag(self, e):
+        if self._stroke is not None:
+            if self._brushing():
+                self._brush_paint(e)
+            return
         if not self.drag or not self._glass_ready():
             return
         kind, sx, sy, (x, y, w, h) = self.drag
@@ -819,6 +996,8 @@ class ScannerApp:
 
     def _on_release(self, _):
         self.drag = None
+        if self._stroke is not None:
+            self._brush_apply()
 
     # ---- background work ----
     def _lock(self, busy):
@@ -1157,9 +1336,13 @@ class ScannerApp:
             usable = page is not None
             if key == "threshold":
                 usable = usable and page.bw
-            if key == "saturation":
+            if key in COLOUR_KEYS:
                 usable = usable and page.img.mode == "RGB" and not page.bw
             sc.state(["!disabled"] if usable else ["disabled"])
+        self.restore_v.set(bool(adj.get("restore")))
+        self.restore_cb.state(
+            ["!disabled"] if page and page.img.mode == "RGB" and not page.bw
+            else ["disabled"])
         self.auto_v.set(bool(adj["auto"]))
         self.auto_cb.state(["!disabled"] if page else ["disabled"])
         self.invert_v.set(bool(adj.get("invert")))
@@ -1193,6 +1376,61 @@ class ScannerApp:
         if page:
             page.adj["invert"] = bool(self.invert_v.get())
             self._page_changed(page)
+
+    def _on_restore(self):
+        page = self._page()
+        if page:
+            page.adj["restore"] = bool(self.restore_v.get())
+            self._page_changed(page)
+
+    def remove_dust(self):
+        page = self._need_page()
+        if not page:
+            return
+        try:
+            import repair
+        except ImportError as e:           # numpy is not installed
+            messagebox.showerror(
+                "Dust and scratches", "Removing dust needs the numpy package "
+                f"({e}).\n\nRun setup.bat, or: pip install numpy")
+            return
+        img = page.img
+        strength = int(round(self.dust_w[0].get()))
+        lines = bool(self.dust_lines_v.get())
+
+        def job(progress):
+            return repair.remove_dust(img, strength, page.dpi, progress, lines)
+
+        def done(result):
+            clean, count = result
+            if page not in self.pages or page.img is not img:
+                return                     # the page changed meanwhile
+            if not count:
+                self.status.set("No dust or scratches found. A higher "
+                                "strength finds fainter ones.")
+                return
+            page.remember("image", img, page.adj["angle"])
+            page.img = clean
+            self._page_changed(page, pixels=True)
+            self.status.set(f"Dust and scratches: {count:,} pixels repaired "
+                            f"({100 * count / (img.width * img.height):.2f}% "
+                            "of the page).")
+        self._work("Looking for dust and scratches...", job, done,
+                   failed="Dust removal failed")
+
+    def undo_repair(self):
+        page = self._need_page()
+        if not page:
+            return
+        if page.undo_last():
+            self._load_adjust(page)
+            self._page_changed(page, pixels=True)
+            left = len(page.undo)
+            self.status.set("Undone." + (f" {left} more step"
+                            f"{'s' if left > 1 else ''} can be undone."
+                                         if left else ""))
+        else:
+            self.status.set("Nothing to undo on this page.")
 
     def _page_changed(self, page, pixels=False):
         page.changed(pixels)
@@ -1233,6 +1471,7 @@ class ScannerApp:
     def crop_page(self):
         page = self._need_page()
         if page:
+            page.remember("image", page.img, page.adj["angle"])
             img = cs.rotate_fine(page.img, page.adj["angle"])
             page.img = cs.crop_to_content(img)
             page.adj["angle"] = 0.0
@@ -1242,12 +1481,14 @@ class ScannerApp:
     def rotate_page(self, degrees):
         page = self._need_page()
         if page:
+            page.remember("image", page.img, page.adj["angle"])
             page.img = page.img.rotate(degrees, expand=True)
             self._page_changed(page, pixels=True)
 
     def flip_page(self):
         page = self._need_page()
         if page:
+            page.remember("image", page.img, page.adj["angle"])
             page.img = page.img.transpose(Image.FLIP_LEFT_RIGHT)
             self._page_changed(page, pixels=True)
 

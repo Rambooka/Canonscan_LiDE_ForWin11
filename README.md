@@ -21,6 +21,8 @@ and N1220U) use the same drivers and are in the scanner list, untried.
   rotate, brightness / contrast, negative colours
 - Stitch several overlapping scans of a poster or large photo into one
   picture
+- Repair old photos: fix faded or red-tinted colours, remove dust and
+  scratches, paint over an object to remove it
 - Read text (Windows' own OCR), print, e-mail, open in another program
 - A Find button that picks the connected scanner, and an Install driver
   button that puts WinUSB on it
@@ -29,7 +31,7 @@ and N1220U) use the same drivers and are in the scanner list, untried.
 
 1. Install [Python 3](https://www.python.org/downloads/).
 2. Double-click `setup.bat`. It creates a `.venv` folder here and installs
-   the two packages the app needs (Pillow and numpy) into it. Or install
+   the packages the app needs (Pillow, numpy and OpenCV) into it. Or install
    them yourself: `pip install -r requirements.txt`.
 3. Plug the scanner into a USB port on the back of the PC.
 4. Double-click `CanoScan.bat` (or run `python canoscan.py`).

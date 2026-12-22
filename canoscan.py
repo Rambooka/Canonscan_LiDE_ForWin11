@@ -959,6 +959,7 @@ def save_pages(pages, path):
 
 ADJ_DEFAULT = {"brightness": 0, "contrast": 0, "saturation": 0, "sharpen": 0,
                "angle": 0.0, "auto": False, "invert": False,
+               "restore": False, "warmth": 0, "tint": 0,
                "threshold": BW_THRESHOLD}
 
 
@@ -1174,6 +1175,14 @@ def apply_adjust(img, adj, bw=False):
     img = rotate_fine(img, adj.get("angle", 0))
     if adj.get("invert"):                  # negative colours
         img = ImageOps.invert(img)
+    if img.mode == "RGB" and (adj.get("restore") or adj.get("warmth")
+                              or adj.get("tint")):
+        try:                               # needs numpy
+            import repair
+            img = repair.colour(img, adj.get("restore"), adj.get("warmth", 0),
+                                adj.get("tint", 0))
+        except ImportError:
+            pass
     if adj.get("auto"):
         img = ImageOps.autocontrast(img, cutoff=(0.5, 0.5), preserve_tone=True)
     v = adj.get("brightness", 0)
@@ -1229,6 +1238,12 @@ def main():
                          "original, into a single picture (use with --pages)")
     ap.add_argument("--negative", action="store_true",
                     help="invert the colours")
+    ap.add_argument("--fix-colour", action="store_true",
+                    help="restore a faded or red-tinted photo")
+    ap.add_argument("--dust", type=int, nargs="?", const=50, default=None,
+                    metavar="0-100",
+                    help="remove dust specks and scratches (strength, "
+                         "50 if not given)")
     ap.add_argument("--list", action="store_true", help="list scanners")
     ap.add_argument("--demo", action="store_true",
                     help="use a simulated scanner")
@@ -1295,6 +1310,19 @@ def main():
     if a.negative:
         pages = [(ImageOps.invert(p.convert("L" if p.mode == "1" else p.mode)),
                   d) for p, d in pages]
+    if a.dust is not None or a.fix_colour:
+        import repair
+        fixed = []
+        for p, d in pages:
+            if p.mode not in ("L", "RGB"):
+                p = p.convert("L" if p.mode == "1" else "RGB")
+            if a.dust is not None:
+                p, n = repair.remove_dust(p, a.dust, d)
+                print(f"dust and scratches: {n} pixels repaired")
+            if a.fix_colour:
+                p = repair.colour(p, restore=True)
+            fixed.append((p, d))
+        pages = fixed
     for f in save_pages(pages, a.out):
         print("saved", f)
 
