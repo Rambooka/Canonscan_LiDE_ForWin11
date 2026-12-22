@@ -43,6 +43,8 @@ REPAIR_SLIDERS = (("Warmth", "warmth", -100, 100),
                   ("Tint", "tint", -100, 100))
 COLOUR_KEYS = ("saturation", "warmth", "tint")   # only for colour pages
 UNDO_BYTES = 600e6        # how much picture data Undo may hold on to per page
+MAX_ZOOM = 8.0            # screen pixels per page pixel, at most
+VIEW_CAP = 6000           # the page is prepared at most this big for the view
 BRUSH = "#ff3b6b"
 SAVE_TYPES = [("PDF document (all pages)", "*.pdf"), ("PNG image", "*.png"),
               ("JPEG image", "*.jpg"), ("TIFF image (all pages)", "*.tif")]
@@ -67,8 +69,12 @@ class Page:
         self.adj = dict(cs.ADJ_DEFAULT)
         self.thumb = None          # strip thumbnail (PhotoImage)
         self.stale = True          # thumbnail needs redrawing
-        self.base = None           # (max_side, downscaled original)
+        self.base = {}             # max_side -> downscaled copy of img
         self.undo = []             # what Undo puts back, oldest first
+        self.original = img        # the scan as it came, for Compare
+        self.version = 0           # goes up with every change
+        self._view = None          # ((max_side, version), picture shown)
+        self._first = None         # (max_side, the original, downscaled)
 
     def remember(self, *entry):
         """Note how to take back a change to the pixels, before making it:
@@ -92,20 +98,47 @@ class Page:
         self.changed(pixels=True)
         return True
 
+    def patch(self, box, piece):
+        """Put new pixels over part of the page; Undo takes them back."""
+        if self.img is self.original:      # keep the scan as it came
+            self.img = self.img.copy()
+        self.remember("patch", box, self.img.crop(box))
+        self.img.paste(piece, box[:2])
+        self.changed(pixels=True)
+
     def changed(self, pixels=False):
         self.stale = True          # keep the old one on screen until then
+        self.version += 1
         if pixels:
-            self.base = None
+            self.base = {}
 
     def render(self, max_side=None):
         img = self.img
         if max_side and max(img.size) > max_side:
-            if not self.base or self.base[0] != max_side:
+            if max_side not in self.base:
+                if len(self.base) > 2:     # thumbnail, fitted view, zoomed
+                    self.base.pop(next(iter(self.base)))
                 small = img.copy()
                 small.thumbnail((max_side, max_side))
-                self.base = (max_side, small)
-            img = self.base[1]
+                self.base[max_side] = small
+            img = self.base[max_side]
         return cs.apply_adjust(img, self.adj, self.bw)
+
+    def view(self, max_side):
+        """render(), remembered until the page changes (zoom and pan redraw
+        often and must not adjust the whole picture every time)."""
+        key = (max_side, self.version)
+        if not self._view or self._view[0] != key:
+            self._view = (key, self.render(max_side))
+        return self._view[1]
+
+    def first(self, max_side):
+        """The scan as it came, at most max_side across."""
+        if not self._first or self._first[0] != max_side:
+            small = self.original.copy()
+            small.thumbnail((max_side, max_side))
+            self._first = (max_side, small)
+        return self._first[1]
 
 
 class ScannerApp:
@@ -125,6 +158,11 @@ class ScannerApp:
         self._syncing = False
         self._page_geo = None      # where the page is drawn (see _draw_page)
         self._stroke = None        # brush path being painted, canvas px
+        self.zoom = 1.0            # page view: 1 = the whole page fits
+        self.pan = (0.5, 0.5)      # centre of the view, as part of the page
+        self._fit = 1.0            # screen px per page px when it just fits
+        self._grab = None          # where a pan drag started
+        self._comparing = False    # the page view shows the original scan
         self._jobs = {}
         self._photo = None
         self._live = None              # (area mm, picture, fraction) of the
@@ -523,6 +561,17 @@ class ScannerApp:
                            command=lambda n=name: self.set_view(n))
             b.pack(side="left")
             self.view_btn[name] = b
+        ttk.Frame(top, width=14).pack(side="left")
+        for text, cmd in (("\u2212", lambda: self.zoom_by(1 / 1.5)),
+                          ("Fit", self.zoom_fit),
+                          ("1:1", self.zoom_actual),
+                          ("+", lambda: self.zoom_by(1.5))):
+            ttk.Button(top, text=text, style="Small.TButton", width=4,
+                       command=cmd).pack(side="left", padx=(0, 3))
+        hold = ttk.Button(top, text="Compare", style="Small.TButton")
+        hold.pack(side="left", padx=(8, 0))
+        hold.bind("<ButtonPress-1>", lambda e: self._compare(True))
+        hold.bind("<ButtonRelease-1>", lambda e: self._compare(False))
         self.caption = tk.StringVar()
         ttk.Label(top, textvariable=self.caption, style="Status.TLabel").pack(
             side="right")
@@ -538,6 +587,18 @@ class ScannerApp:
         self.canvas.bind("<B1-Motion>", self._on_drag)
         self.canvas.bind("<ButtonRelease-1>", self._on_release)
         self.canvas.bind("<Leave>", lambda e: self._brush_ring())
+        self.canvas.bind("<MouseWheel>", self._on_wheel)
+        for button in (2, 3):              # middle or right button: pan
+            self.canvas.bind(f"<ButtonPress-{button}>", self._pan_start)
+            self.canvas.bind(f"<B{button}-Motion>", self._pan_move)
+        for key, cmd in (("<plus>", lambda e: self.zoom_by(1.5)),
+                         ("<equal>", lambda e: self.zoom_by(1.5)),
+                         ("<minus>", lambda e: self.zoom_by(1 / 1.5)),
+                         ("<Key-0>", lambda e: self.zoom_fit()),
+                         ("<Key-1>", lambda e: self.zoom_actual()),
+                         ("<KeyPress-c>", lambda e: self._compare(True)),
+                         ("<KeyRelease-c>", lambda e: self._compare(False))):
+            self.canvas.bind(key, cmd)
         self._mark_view()
 
     def _later(self, name, ms, fn):
@@ -581,23 +642,105 @@ class ScannerApp:
         c.configure(cursor="crosshair" if self.brush_v.get() else "arrow")
         cw, ch = c.winfo_width(), c.winfo_height()
         page = self.pages[self.current]
-        side = max(64, max(cw, ch) - 2 * self.pad)
-        img = page.render(max_side=side)
-        if img.mode == "1":
-            img = img.convert("L")
-        img.thumbnail((cw - 2 * self.pad, ch - 2 * self.pad))
-        self._photo = ImageTk.PhotoImage(img)
+        first = self._comparing            # show the scan as it came
+        w, h = (page.original if first else page.img).size
+        self._fit = min((cw - 2 * self.pad) / w, (ch - 2 * self.pad) / h)
+        self.zoom = min(max(1.0, self.zoom), max(1.0, MAX_ZOOM / self._fit))
+        scale = self._fit * self.zoom      # screen px per page px
+        # fitted: just big enough for the screen; zoomed: one full-size
+        # picture for every zoom step, prepared once
+        side = int(min(max(w, h), VIEW_CAP) if self.zoom > 1 else
+                   min(max(w, h), max(64, round(max(w, h) * scale))))
+        img = page.first(side) if first else page.view(side)
+        k = img.width / w                  # picture px per page px
+        # the part of the page that is on screen, in page px
+        vw = min(w, cw / scale) if self.zoom > 1 else w
+        vh = min(h, ch / scale) if self.zoom > 1 else h
+        cx = min(max(self.pan[0] * w, vw / 2), w - vw / 2)
+        cy = min(max(self.pan[1] * h, vh / 2), h - vh / 2)
+        self.pan = (cx / w, cy / h)
+        left, top = cx - vw / 2, cy - vh / 2
+        part = img.crop((round(left * k), round(top * k),
+                         round((left + vw) * k), round((top + vh) * k)))
+        if part.mode == "1":
+            part = part.convert("L")
+        size = (max(1, round(vw * scale)), max(1, round(vh * scale)))
+        if part.size != size:              # big pixels when far zoomed in
+            part = part.resize(size, Image.NEAREST if scale > 2.5 * k
+                               else Image.BILINEAR if scale > k
+                               else Image.LANCZOS)
+        self._photo = ImageTk.PhotoImage(part)
         c.delete("all")
-        c.create_image(cw // 2, ch // 2, image=self._photo)
-        w, h = page.img.size
-        # where the page is on the canvas: left, top, screen px per page px
-        self._page_geo = (cw // 2 - img.width / 2, ch // 2 - img.height / 2,
-                          img.width / w)
+        x0, y0 = (cw - size[0]) / 2, (ch - size[1]) / 2
+        c.create_image(x0, y0, image=self._photo, anchor="nw")
+        # where page pixel (0, 0) is on the canvas, and screen px per page px
+        self._page_geo = (x0 - left * scale, y0 - top * scale, scale)
         self._stroke = None
         kind = "black & white" if page.bw else (
             "colour" if page.img.mode == "RGB" else "gray")
+        note = "  \u00b7  the scan as it came" if first else (
+            f"  \u00b7  {round(scale * 100)}%" if self.zoom > 1 else "")
         self.caption.set(f"Page {self.current + 1} of {len(self.pages)}  \u00b7  "
-                         f"{w} x {h} px  \u00b7  {page.dpi} dpi  \u00b7  {kind}")
+                         f"{w} x {h} px  \u00b7  {page.dpi} dpi  \u00b7  {kind}"
+                         + note)
+
+    # ---- zoom, pan, compare (page view) ----
+    def _zoomable(self):
+        return (self.view == "page" and bool(self.pages)
+                and self._page_geo is not None)
+
+    def zoom_by(self, factor, at=None):
+        """Zoom the page view; `at` is the canvas point that stays put."""
+        if not self._zoomable():
+            return
+        c = self.canvas
+        cw, ch = c.winfo_width(), c.winfo_height()
+        x0, y0, scale = self._page_geo
+        w, h = self.pages[self.current].img.size
+        ax, ay = at if at else (cw / 2, ch / 2)
+        px, py = (ax - x0) / scale, (ay - y0) / scale   # page point there
+        self.zoom = min(max(1.0, self.zoom * factor),
+                        max(1.0, MAX_ZOOM / self._fit))
+        if abs(self.zoom - 1) < 0.02:
+            self.zoom = 1.0
+        new = self._fit * self.zoom
+        self.pan = ((px + (cw / 2 - ax) / new) / w,
+                    (py + (ch / 2 - ay) / new) / h)
+        self._redraw()
+
+    def zoom_fit(self):
+        self.zoom, self.pan = 1.0, (0.5, 0.5)
+        if self._zoomable():
+            self._redraw()
+
+    def zoom_actual(self):
+        """One page pixel per screen pixel."""
+        if self._zoomable():
+            self.zoom_by(1 / (self._fit * self.zoom))
+
+    def _on_wheel(self, e):
+        if self._zoomable():
+            self.zoom_by(1.25 if e.delta > 0 else 1 / 1.25, (e.x, e.y))
+
+    def _pan_start(self, e):
+        self.canvas.focus_set()
+        self._grab = (e.x, e.y, self.pan) if self._zoomable() else None
+
+    def _pan_move(self, e):
+        if not self._grab or not self._zoomable():
+            return
+        gx, gy, (px, py) = self._grab
+        scale = self._page_geo[2]
+        w, h = self.pages[self.current].img.size
+        self.pan = (px - (e.x - gx) / scale / w, py - (e.y - gy) / scale / h)
+        self._later("page", 8, self._redraw)
+
+    def _compare(self, on):
+        if on == self._comparing or (on and not self._zoomable()):
+            return
+        self._comparing = on
+        if self.view == "page" and self.pages:
+            self._redraw()
 
     # ---- glass view ----
     def _draw_glass(self):
@@ -951,8 +1094,7 @@ class ScannerApp:
                 self.status.set("That was outside the page.")
                 return
             box, patch = found
-            page.remember("patch", box, img.crop(box))
-            img.paste(patch, box[:2])
+            page.patch(box, patch)
             self._page_changed(page, pixels=True)
             self.status.set("Removed. Not right? Press \"Undo last repair\" "
                             "and paint it again, a little wider.")
@@ -966,9 +1108,13 @@ class ScannerApp:
             self.canvas.configure(cursor=CURSORS[self._hit(e)])
 
     def _on_press(self, e):
+        self.canvas.focus_set()
         if self._brushing():
             self._stroke = []
             self._brush_paint(e)
+            return
+        if self.view == "page":
+            self._pan_start(e)
             return
         if self.busy or not self._glass_ready():
             return
@@ -983,6 +1129,9 @@ class ScannerApp:
         if self._stroke is not None:
             if self._brushing():
                 self._brush_paint(e)
+            return
+        if self.view == "page":
+            self._pan_move(e)
             return
         if not self.drag or not self._glass_ready():
             return
@@ -1015,6 +1164,7 @@ class ScannerApp:
 
     def _on_release(self, _):
         self.drag = None
+        self._grab = None
         if self._stroke is not None:
             self._brush_apply()
 
@@ -1547,6 +1697,8 @@ class ScannerApp:
             c.xview_moveto(max(0.0, (sel_x[0] - 40) / x))
 
     def select_page(self, i):
+        if i != self.current:
+            self.zoom, self.pan = 1.0, (0.5, 0.5)
         self.current = i
         self._load_adjust(self.pages[i])
         self.view = "page"
