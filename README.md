@@ -16,14 +16,25 @@ and N1220U) use the same drivers and are in the scanner list, untried.
   as the carriage moves
 - 75 to 1200 dpi in colour, gray or black & white, with time remaining and
   a Stop button
-- Several pages into one PDF, or PNG / JPEG / TIFF
+- Several pages into one PDF, or PNG / JPEG / TIFF. PDFs are searchable:
+  the text on the page can be found, selected and copied
+- One-click profiles: every photo on the glass to its own JPEG, a document
+  to a searchable PDF, a photocopy (scan and print), scan to the clipboard,
+  and your own; files are named automatically
+- Zoom in to the pixels, drag to move around, hold Compare to see the scan
+  as it came
 - Split several photos on the glass into separate pages, straighten, crop,
   rotate, brightness / contrast, negative colours
 - Stitch several overlapping scans of a poster or large photo into one
   picture
 - Repair old photos: fix faded or red-tinted colours, remove dust and
-  scratches, paint over an object to remove it
-- Read text (Windows' own OCR), print, e-mail, open in another program
+  scratches, paint over an object to remove it, fix red eyes, click
+  something white to balance the colours
+- Clean up: remove the dot pattern of printed pictures, reduce noise,
+  whiten paper and remove show-through, remove punch holes, skip blank
+  pages
+- Read text (Windows' own OCR), print, e-mail, copy to the clipboard, open
+  in another program
 - A Find button that picks the connected scanner, and an Install driver
   button that puts WinUSB on it
 

@@ -6,11 +6,13 @@ Two views share the big canvas:
 """
 import json
 import os
+import re
 import subprocess
 import tempfile
 import threading
 import time
 import tkinter as tk
+from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
 from PIL import Image, ImageEnhance, ImageOps, ImageTk
@@ -49,6 +51,52 @@ BRUSH = "#ff3b6b"
 SAVE_TYPES = [("PDF document (all pages)", "*.pdf"), ("PNG image", "*.png"),
               ("JPEG image", "*.jpg"), ("TIFF image (all pages)", "*.tif")]
 SETTINGS_FILE = cs.SANE_ROOT / "home" / "settings.json"
+# One-click profiles: scan with fixed settings, then do something with the
+# result. "area": "full" (whole glass), "a4" or "selection" (as drawn on the
+# glass, or [left, top, width, height] in mm). "then": "save" (into a folder
+# under an automatic name), "print" (a photocopy), "clipboard" or "pages".
+BUILTIN_PROFILES = (
+    {"name": "Photos on the glass \u2192 one JPEG each", "mode": "Color",
+     "dpi": 300, "area": "full", "split": True, "straighten": True,
+     "then": "save", "format": "jpg"},
+    {"name": "Document \u2192 searchable PDF", "mode": "Gray", "dpi": 300,
+     "area": "a4", "clean": True, "then": "save", "format": "pdf"},
+    {"name": "Photocopy (scan and print)", "mode": "Gray", "dpi": 200,
+     "area": "a4", "clean": True, "then": "print"},
+    {"name": "Scan to clipboard", "mode": "Color", "dpi": 200,
+     "area": "selection", "then": "clipboard"},
+)
+THEN = {"pages": "Only add the pages", "save": "Save automatically",
+        "print": "Print (photocopy)", "clipboard": "Copy to the clipboard"}
+TYPING = ("TEntry", "TSpinbox", "TCombobox", "Entry", "Spinbox", "Text")
+
+
+def write_pages(pages, path, searchable=False, progress=None):
+    """Save [(image, dpi)] to path: (files written, a remark or "").
+    A PDF gets a text layer when `searchable` and Windows can read it."""
+    note = ""
+    if searchable and str(path).lower().endswith(".pdf"):
+        try:
+            words = scan_extras.save_searchable_pdf(pages, path, progress)
+            return [Path(path)], (f"searchable, {words} words" if words
+                                  else "no text found on it")
+        except scan_extras.ExtraError as e:
+            note = "not searchable: " + str(e).splitlines()[0]
+    return cs.save_pages(pages, path), note
+
+
+def auto_names(folder, ext, count=1):
+    """The next free Scan_<date>_<number> file names in a folder."""
+    folder = Path(folder)
+    stamp = time.strftime("%Y-%m-%d")
+    used = [0]
+    if folder.is_dir():
+        for f in folder.iterdir():
+            m = re.match(rf"Scan_{stamp}_(\d+)(_\d+)?\.\w+$", f.name)
+            if m:
+                used.append(int(m.group(1)))
+    return [folder / f"Scan_{stamp}_{max(used) + 1 + i:03d}.{ext}"
+            for i in range(count)]
 
 
 def _clock(seconds):
@@ -190,8 +238,15 @@ class ScannerApp:
         self.set_selection(self.sel, custom=self.cfg.get("paper") == "Custom")
         self._load_adjust(None)
         root.protocol("WM_DELETE_WINDOW", self._on_close)
+        self._build_menu()
         root.bind("<F5>", lambda e: self.start_preview())
-        root.bind("<Control-s>", lambda e: self.save())
+        root.bind("<F6>", lambda e: self.start_scan())
+        for key in ("s", "S"):             # "S": with Caps Lock on
+            root.bind(f"<Control-{key}>", lambda e: self.save())
+            root.bind(f"<Control-Shift-{key}>", lambda e: self.quick_save())
+        root.bind("<Control-c>", lambda e: self._unless_typing(self.copy_page))
+        root.bind("<Control-z>",
+                  lambda e: self._unless_typing(self.undo_repair))
         root.bind("<Delete>", self._on_delete_key)
         if demo:
             self.status.set("Demo mode: scans are simulated.")
@@ -207,6 +262,105 @@ class ScannerApp:
     @property
     def bed_h(self):
         return self.model.bed[1]
+
+    def _unless_typing(self, action):
+        """Run a keyboard shortcut unless the keys belong to a text field."""
+        w = self.root.focus_get()
+        if w is None or w.winfo_class() not in TYPING:
+            action()
+
+    # ---- menu bar ----
+    def _build_menu(self):
+        bar = tk.Menu(self.root)
+        self.searchable_v = tk.BooleanVar(
+            value=self.cfg.get("searchable", True))
+        self.skip_blank_v = tk.BooleanVar(
+            value=self.cfg.get("skip_blank", False))
+
+        def keep(key, var):
+            return lambda: self.cfg.__setitem__(key, bool(var.get()))
+
+        m = tk.Menu(bar, tearoff=0)
+        m.add_command(label="Save...", accelerator="Ctrl+S",
+                      command=self.save)
+        m.add_command(label="Quick save (automatic name)",
+                      accelerator="Ctrl+Shift+S", command=self.quick_save)
+        m.add_command(label="Quick-save folder...",
+                      command=self.choose_quick_dir)
+        m.add_checkbutton(label="Make PDFs searchable (reads the text)",
+                          variable=self.searchable_v,
+                          command=keep("searchable", self.searchable_v))
+        m.add_separator()
+        m.add_command(label="Copy page to the clipboard",
+                      accelerator="Ctrl+C", command=self.copy_page)
+        m.add_command(label="Print...", command=self.print_page)
+        m.add_command(label="E-mail...", command=self.mail_pages)
+        m.add_separator()
+        m.add_command(label="Exit", command=self._on_close)
+        bar.add_cascade(label="File", menu=m)
+
+        self.oneclick_menu = tk.Menu(bar, tearoff=0)
+        bar.add_cascade(label="One click", menu=self.oneclick_menu)
+        self._fill_oneclick()
+
+        m = tk.Menu(bar, tearoff=0)
+        m.add_command(label="Zoom in", accelerator="+",
+                      command=lambda: self.zoom_by(1.5))
+        m.add_command(label="Zoom out", accelerator="-",
+                      command=lambda: self.zoom_by(1 / 1.5))
+        m.add_command(label="Whole page", accelerator="0",
+                      command=self.zoom_fit)
+        m.add_command(label="Actual pixels", accelerator="1",
+                      command=self.zoom_actual)
+        m.add_separator()
+        m.add_command(label="Glass", command=lambda: self.set_view("glass"))
+        m.add_command(label="Page", command=lambda: self.set_view("page"))
+        bar.add_cascade(label="View", menu=m)
+
+        m = tk.Menu(bar, tearoff=0)
+        m.add_command(label="Undo last repair", accelerator="Ctrl+Z",
+                      command=self.undo_repair)
+        m.add_separator()
+        for label, cmd in (
+                ("Remove dust and scratches", self.remove_dust),
+                ("Remove print dots", self.descreen_page),
+                ("Reduce noise", self.denoise_page),
+                ("Whiten paper, remove show-through", self.clean_page),
+                ("Remove punch holes", self.punch_page), (None, None),
+                ("Read text", self.read_text),
+                ("Stitch pages into one", self.stitch_pages)):
+            if label:
+                m.add_command(label=label, command=cmd)
+            else:
+                m.add_separator()
+        bar.add_cascade(label="Tools", menu=m)
+        self.root.configure(menu=bar)
+        self.menubar = bar
+
+    def _profiles(self):
+        return list(BUILTIN_PROFILES) + list(self.cfg.get("profiles", []))
+
+    def _fill_oneclick(self):
+        m = self.oneclick_menu
+        m.delete(0, "end")
+        for prof in self._profiles():
+            m.add_command(label=prof["name"],
+                          command=lambda p=prof: self.run_profile(p))
+        m.add_separator()
+        m.add_command(label="Save the current settings as a profile...",
+                      command=self.profile_dialog)
+        mine = self.cfg.get("profiles", [])
+        if mine:
+            sub = tk.Menu(m, tearoff=0)
+            for prof in mine:
+                sub.add_command(label=prof["name"],
+                                command=lambda p=prof: self.delete_profile(p))
+            m.add_cascade(label="Delete a profile", menu=sub)
+        m.add_separator()
+        m.add_checkbutton(
+            label="Skip blank pages", variable=self.skip_blank_v,
+            command=lambda: self.cfg.__setitem__(
+                "skip_blank", bool(self.skip_blank_v.get())))
 
     # ---- settings ----
     def _load_settings(self):
@@ -256,6 +410,10 @@ class ScannerApp:
                      focuscolor=CARD)
         st.map("Side.TCheckbutton", background=[("active", CARD)],
                indicatorcolor=[("selected", ACCENT)])
+        st.configure("Side.TRadiobutton", background=CARD, foreground=FG,
+                     focuscolor=CARD)
+        st.map("Side.TRadiobutton", background=[("active", CARD)],
+               indicatorcolor=[("selected", ACCENT)])
         st.configure("TButton", padding=(8, 6), relief="flat",
                      background="#e5e7eb", foreground=FG, borderwidth=0,
                      focuscolor="#e5e7eb")
@@ -291,7 +449,7 @@ class ScannerApp:
         st.configure("TNotebook", background=CARD, borderwidth=0,
                      tabmargins=(0, 0, 0, 0), **flat)
         st.configure("TNotebook.Tab", background="#eef0f3", foreground=MUTED,
-                     padding=(18, 6), borderwidth=0,
+                     padding=(11, 6), borderwidth=0,
                      font=("Segoe UI Semibold", 10), **flat)
         st.map("TNotebook.Tab", foreground=[("selected", "white")],
                background=[("selected", ACCENT)], **{k: [("selected", ACCENT)]
@@ -707,10 +865,15 @@ class ScannerApp:
         self._stroke = None
         kind = "black & white" if page.bw else (
             "colour" if page.img.mode == "RGB" else "gray")
-        note = "  \u00b7  the scan as it came" if first else (
-            f"  \u00b7  {round(scale * 100)}%" if self.zoom > 1 else "")
-        self.caption.set(f"{w} x {h} px  \u00b7  {page.dpi} dpi  \u00b7  {kind}"
-                         + note)
+        note = "the scan as it came" if first else (
+            f"{round(scale * 100)}%" if self.zoom > 1 else "")
+        if cw >= 820:
+            parts = [f"{w} x {h} px", f"{page.dpi} dpi", kind, note]
+        elif note:                         # a narrow window: only the news
+            parts = [f"{page.dpi} dpi" if not first else "", note]
+        else:
+            parts = [f"{w}x{h}", f"{page.dpi} dpi"]
+        self.caption.set("  \u00b7  ".join(x for x in parts if x))
 
     # ---- zoom, pan, compare (page view) ----
     def _zoomable(self):
@@ -1547,12 +1710,17 @@ class ScannerApp:
                    eta=cs.estimate_time(model, "Color", 75))
 
     def start_scan(self):
-        dpi = int(self.dpi_v.get())
-        area = tuple(round(v, 1) for v in self.sel)
-        mode = cs.MODES[self.mode_v.get()]
+        self._scan(self.mode_v.get(), int(self.dpi_v.get()),
+                   tuple(round(v, 1) for v in self.sel),
+                   self.split_v.get(), self.straighten_v.get())
+
+    def _scan(self, mode_name, dpi, area, split=False, straighten=False,
+              clean=False, restore=False, after=None):
+        """Scan and add the result as pages; after(new pages) runs then."""
+        mode = cs.MODES[mode_name]
         bw = mode == "Lineart"       # scanned in gray, thresholded per page
-        split, straighten = self.split_v.get(), self.straighten_v.get()
         model = self.model
+        skip = bool(self.cfg.get("skip_blank"))
 
         def job(progress):
             img = self.backend(
@@ -1560,28 +1728,246 @@ class ScannerApp:
                 cancel=self._cancel,
                 live=lambda pic, part: self._on_live(area, pic, part))
             if split:
-                return cs.split_items(img, straighten)
-            if straighten:
-                return [cs.rotate_fine(img, cs.deskew_angle(img))]
-            return [img]
+                items = cs.split_items(img, straighten)
+            elif straighten:
+                items = [cs.rotate_fine(img, cs.deskew_angle(img))]
+            else:
+                items = [img]
+            blank = 0
+            if skip or clean:
+                try:
+                    import repair
+                except ImportError:        # numpy missing: leave as scanned
+                    repair = None
+                if repair and skip:
+                    kept = [i for i in items if not repair.is_blank(i, dpi)]
+                    blank, items = len(items) - len(kept), kept
+                if repair and clean:
+                    items = [repair.clean_document(i, 50, dpi) for i in items]
+            return items, blank
 
-        def done(items):
+        def done(result):
+            items, blank = result
+            new = []
             for img in items:
-                self.pages.append(Page(img, dpi, bw))
+                page = Page(img, dpi, bw)
+                page.adj["restore"] = bool(restore and img.mode == "RGB")
+                self.pages.append(page)
+                new.append(page)
+            skipped = (f" Skipped {blank} blank page"
+                       f"{'s' if blank != 1 else ''}." if blank else "")
+            if not new:
+                self.status.set("Nothing added." + skipped)
+                return
+            self.zoom, self.pan = 1.0, (0.5, 0.5)
             self.current = len(self.pages) - 1
             self._load_adjust(self.pages[self.current])
             self.view = "page"
             self._mark_view()
             self._redraw()
             self._refresh_strip()
-            n = len(items)
+            n = len(new)
             self.status.set(f"Added {n} page{'s' if n != 1 else ''} "
-                            f"({len(self.pages)} in total).")
+                            f"({len(self.pages)} in total)." + skipped)
             if not self.demo:
                 self._save_settings()
+            if after:
+                after(new)
         self.set_view("glass")             # the scan shows there as it comes
         self._work(f"Scanning at {dpi} dpi...", job, done, timed=True,
                    eta=cs.estimate_time(model, mode, dpi, area))
+
+    # ---- one-click profiles ----
+    def _quick_dir(self):
+        return Path(self.cfg.get("quick_dir")
+                    or Path.home() / "Documents" / "Scans")
+
+    def choose_quick_dir(self):
+        folder = filedialog.askdirectory(
+            title="Folder for quick saves and one-click profiles",
+            initialdir=str(self._quick_dir().parent
+                           if not self._quick_dir().is_dir()
+                           else self._quick_dir()))
+        if folder:
+            self.cfg["quick_dir"] = folder
+            self.status.set(f"Quick saves go to {folder}")
+            if not self.demo:
+                self._save_settings()
+
+    def run_profile(self, prof):
+        """Scan as a profile says and then save, print or copy the result."""
+        if self.busy:
+            return
+        area = prof.get("area", "selection")
+        if area == "full":
+            area = (0.0, 0.0, self.bed_w, self.bed_h)
+        elif area == "a4":
+            area = (0.0, 0.0, min(210.0, self.bed_w), min(297.0, self.bed_h))
+        elif area == "selection":
+            area = tuple(round(v, 1) for v in self.sel)
+        else:
+            l, t, w, h = (float(v) for v in area)
+            area = (l, t, min(w, self.bed_w - l), min(h, self.bed_h - t))
+        dpi = self.model.nearest_dpi(int(prof.get("dpi", 300)))
+        mode = prof.get("mode", "Color")
+        if mode not in cs.MODES:
+            mode = "Color"
+        then = prof.get("then", "pages")
+
+        def after(new):
+            if then == "save":
+                self.quick_save(new, prof.get("format", "pdf"),
+                                prof.get("folder"))
+            elif then == "print":
+                for page in new:
+                    self._print(page)
+            elif then == "clipboard":
+                self.copy_page(new[-1])
+        self._scan(mode, dpi, area, bool(prof.get("split")),
+                   bool(prof.get("straighten")), bool(prof.get("clean")),
+                   bool(prof.get("restore")), after)
+
+    def quick_save(self, pages=None, fmt="pdf", folder=None):
+        """Save pages (all, if none are given) without asking for a name:
+        Scan_<date>_<number> in the quick-save folder. A PDF holds them
+        all; pictures get one file per page."""
+        pages = list(pages or self.pages)
+        if not pages:
+            messagebox.showinfo("Quick save", "Scan a page first.")
+            return
+        folder = Path(folder or self._quick_dir())
+        searchable = bool(self.searchable_v.get())
+
+        def job(progress):
+            folder.mkdir(parents=True, exist_ok=True)
+            made = [(p.render(), p.dpi) for p in pages]
+            progress(40)
+            if fmt == "pdf":
+                return write_pages(made, auto_names(folder, "pdf")[0],
+                                   searchable)
+            files = []
+            for item, name in zip(made, auto_names(folder, fmt, len(made))):
+                files += cs.save_pages([item], name)
+            return files, ""
+
+        def done(result):
+            files, note = result
+            self.status.set(
+                f"Saved {len(files)} file{'s' if len(files) != 1 else ''} "
+                f"to {folder}: {files[0].name}"
+                + (f" ... {files[-1].name}" if len(files) > 1 else "")
+                + (f" ({note})" if note else ""))
+        self._work("Saving...", job, done, failed="Save failed")
+
+    def copy_page(self, page=None):
+        page = page or self._need_page()
+        if not page:
+            return
+        try:
+            scan_extras.copy_image(page.render(), self.root.winfo_id())
+            self.status.set("Page copied: paste it into another program "
+                            "with Ctrl+V.")
+        except scan_extras.ExtraError as e:
+            messagebox.showerror("Copy", str(e))
+
+    def profile_dialog(self):
+        """Ask for a name and what to do after the scan, and keep the
+        current scan settings as a one-click profile."""
+        win = tk.Toplevel(self.root)
+        win.title("New one-click profile")
+        win.configure(bg=CARD)
+        win.transient(self.root)
+        win.resizable(False, False)
+        box = ttk.Frame(win, style="Side.TFrame", padding=16)
+        box.pack(fill="both", expand=True)
+        area = [round(v, 1) for v in self.sel]
+        ttk.Label(box, style="Muted.TLabel", justify="left", text=(
+            f"Scans in {self.mode_v.get().lower()} at {self.dpi_v.get()} dpi, "
+            f"the area {area[2]:g} x {area[3]:g} mm drawn on the glass"
+            + (", split into separate items" if self.split_v.get() else "")
+            + (", straightened" if self.straighten_v.get() else "") + "."
+        ), wraplength=380).pack(anchor="w", pady=(0, 10))
+        ttk.Label(box, text="Name", style="Side.TLabel").pack(anchor="w")
+        name_v = tk.StringVar(value=f"{self.mode_v.get()} {self.dpi_v.get()} dpi")
+        entry = ttk.Entry(box, textvariable=name_v, width=44)
+        entry.pack(fill="x", pady=(2, 10))
+        ttk.Label(box, text="After scanning", style="Side.TLabel").pack(
+            anchor="w")
+        then_v = tk.StringVar(value="save")
+        for key, text in THEN.items():
+            ttk.Radiobutton(box, text=text, value=key, variable=then_v,
+                            style="Side.TRadiobutton").pack(anchor="w")
+        row = ttk.Frame(box, style="Side.TFrame")
+        row.pack(fill="x", pady=(8, 0))
+        ttk.Label(row, text="Save as", style="Side.TLabel").pack(side="left")
+        fmt_v = tk.StringVar(value="pdf")
+        ttk.Combobox(row, textvariable=fmt_v, values=("pdf", "jpg", "png"),
+                     state="readonly", width=6).pack(side="left", padx=8)
+        folder_v = tk.StringVar(value=str(self._quick_dir()))
+
+        def browse():
+            f = filedialog.askdirectory(parent=win,
+                                        initialdir=folder_v.get() or None)
+            if f:
+                folder_v.set(f)
+        ttk.Button(row, text="Folder...", style="Small.TButton",
+                   command=browse).pack(side="left")
+        ttk.Label(box, textvariable=folder_v, style="Muted.TLabel",
+                  wraplength=380).pack(anchor="w", pady=(4, 12))
+        fix_v = tk.BooleanVar(value=False)
+        clean_v = tk.BooleanVar(value=False)
+        ttk.Checkbutton(box, text="Fix faded or red-tinted colours",
+                        variable=fix_v, style="Side.TCheckbutton").pack(
+            anchor="w")
+        ttk.Checkbutton(box, text="Whiten the paper (documents)",
+                        variable=clean_v, style="Side.TCheckbutton").pack(
+            anchor="w", pady=(0, 12))
+
+        def ok():
+            name = name_v.get().strip()
+            if not name:
+                entry.focus_set()
+                return
+            self.add_profile({
+                "name": name, "mode": self.mode_v.get(),
+                "dpi": int(self.dpi_v.get()), "area": area,
+                "split": bool(self.split_v.get()),
+                "straighten": bool(self.straighten_v.get()),
+                "restore": bool(fix_v.get()), "clean": bool(clean_v.get()),
+                "then": then_v.get(), "format": fmt_v.get(),
+                "folder": folder_v.get()})
+            win.destroy()
+        row = ttk.Frame(box, style="Side.TFrame")
+        row.pack(fill="x")
+        ttk.Button(row, text="Cancel", command=win.destroy).pack(side="right")
+        ttk.Button(row, text="Save profile", style="Accent.TButton",
+                   command=ok).pack(side="right", padx=(0, 8))
+        entry.focus_set()
+        entry.selection_range(0, "end")
+        win.bind("<Return>", lambda e: ok())
+        win.bind("<Escape>", lambda e: win.destroy())
+        win.grab_set()
+        self._profile_win = (win, name_v, then_v, fmt_v, folder_v, ok)
+
+    def add_profile(self, prof):
+        mine = [p for p in self.cfg.get("profiles", [])
+                if p["name"] != prof["name"]]
+        self.cfg["profiles"] = mine + [prof]
+        self._fill_oneclick()
+        self.status.set(f"Profile \"{prof['name']}\" is now in the One click "
+                        "menu.")
+        if not self.demo:
+            self._save_settings()
+
+    def delete_profile(self, prof):
+        if not messagebox.askyesno(
+                "Delete a profile", f"Delete the profile \"{prof['name']}\"?"):
+            return
+        self.cfg["profiles"] = [p for p in self.cfg.get("profiles", [])
+                                if p["name"] != prof["name"]]
+        self._fill_oneclick()
+        if not self.demo:
+            self._save_settings()
 
     # ---- adjustments ----
     def _page(self):
@@ -1973,17 +2359,21 @@ class ScannerApp:
             return
         self.cfg["save_dir"] = os.path.dirname(path)
         pages = list(self.pages)
+        searchable = bool(self.searchable_v.get())
 
         def job(progress):
             out = []
             for n, p in enumerate(pages):
                 out.append((p.render(), p.dpi))
-                progress(100 * (n + 1) / (len(pages) + 1))
-            return cs.save_pages(out, path)
+                progress(50 * (n + 1) / len(pages))
+            return write_pages(out, path, searchable,
+                               lambda v: progress(50 + v / 2))
 
-        def done(files):
+        def done(result):
+            files, note = result
             self.status.set(f"Saved {len(files)} file"
-                            f"{'s' if len(files) != 1 else ''}: {files[0]}")
+                            f"{'s' if len(files) != 1 else ''}: {files[0]}"
+                            + (f" ({note})" if note else ""))
             if not self.demo:
                 self._save_settings()
         self._work("Saving...", job, done, failed="Save failed")
@@ -1991,8 +2381,10 @@ class ScannerApp:
     def print_page(self):
         """Send the current page to Windows' print dialog (a 'copy')."""
         page = self._need_page()
-        if not page:
-            return
+        if page:
+            self._print(page)
+
+    def _print(self, page):
         try:
             fd, tmp = tempfile.mkstemp(prefix="canoscan-print-", suffix=".png")
             os.close(fd)
@@ -2061,13 +2453,14 @@ class ScannerApp:
         pages = list(self.pages)
         path = os.path.join(tempfile.mkdtemp(prefix="canoscan-mail-"),
                             time.strftime("scan-%Y%m%d-%H%M%S.pdf"))
+        searchable = bool(self.searchable_v.get())
 
         def job(progress):
             out = []
             for n, p in enumerate(pages):
                 out.append((p.render(), p.dpi))
                 progress(100 * (n + 1) / (len(pages) + 1))
-            cs.save_pages(out, path)
+            write_pages(out, path, searchable)
 
         def failed(err):
             self.status.set("Could not open a new e-mail; the PDF is ready.")

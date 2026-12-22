@@ -29,10 +29,10 @@ There is no kernel driver. The stack is:
 | `CanoScan.pyw` | Double-click launcher (no console window), with the system's Python |
 | `CanoScan.bat` | The same, but with the `.venv` environment when `setup.bat` has made one |
 | `requirements.txt`, `setup.bat` | The Python packages the app needs (Pillow, numpy, and OpenCV for removing objects), and a script that creates `.venv` and installs them |
-| `repair.py` | Photo repairs on the **Repair** tab: colour cast, dust and scratches, removing an object (`--fix-colour`, `--dust`) |
+| `repair.py` | Repairs on the **Repair** and **Clean** tabs: colour cast, white point, dust and scratches, removing an object, red eyes, print dots, noise, paper whitening, punch holes, blank-page check (`--fix-colour`, `--dust`) |
 | `stitch.py` | Joins overlapping scans of a large original into one picture (the **Stitch pages into one** button, `--stitch`) |
 | `scanner_models.py` | The list of supported scanners: USB id, name, SANE backend |
-| `scan_extras.py` | Read text (Windows' own OCR), new e-mail with the pages attached, open a page in another program |
+| `scan_extras.py` | Read text (Windows' own OCR), searchable PDFs, copy to the clipboard, new e-mail with the pages attached, open a page in another program |
 | `winusb_setup.py` | Installs Windows' WinUSB driver on the connected scanners (the window's **Install driver** button) |
 | `sane/bin/` | `scanimage.exe`, `cygwin1.dll`, the C++ runtime DLLs the `genesys` backend needs, and Cygwin's `kill.exe` (the Stop button) |
 | `sane/etc/sane.d/` | SANE config (`dll.conf` and one `.conf` per backend) |
@@ -133,7 +133,8 @@ python winusb_setup.py --install   # install WinUSB for the scanner (asks for ad
 ```
 
 Needs Python 3 with Pillow; numpy for stitching and repairs; OpenCV
-(`opencv-python-headless`) for removing objects (`requirements.txt`).
+(`opencv-python-headless`) for removing objects and punch holes
+(`requirements.txt`).
 Tkinter ships with Python.
 
 ## Things to know before changing code
@@ -248,8 +249,74 @@ Tkinter ships with Python.
     `simple=True` is the old smooth fill (`_smooth_fill`), also the
     fallback when there is too little picture around. Needs OpenCV;
     without it the brush shows a message and does nothing.
-  - *Undo last repair* takes back dust removal, each brush stroke, and
+  - *Click something white or gray* (`white_point`, `adj["balance"]`) is
+    the fourth colour adjustment: three gains that make the clicked spot
+    neutral. Reset clears it.
+  - *Fix red eyes* (`red_eye`): each click looks, within the brush size,
+    for strongly red pixels and makes them dark and gray. Nothing red
+    there: a message, nothing changes.
+  - The mouse tools share one variable, `tool_v` ("" / "brush" / "redeye" /
+    "picker"); `_click_tool` handles the two that work by clicking.
+  - *Undo last repair* (also Ctrl+Z) takes back every change to the page
+    itself: dust removal, brush strokes, red eyes, the Clean tab, and
     crop / rotate / flip, per page (`Page.undo`, up to 40 steps or 600 MB).
+- **Clean tab** (`repair.py`; each button changes the page, Undo takes it
+  back; all go through `_repair_job`):
+  - *Remove print dots* (`screen_period`, `descreen`): a printed picture
+    is made of a regular dot screen, which shows as sharp spikes in the
+    Fourier transform. The strongest spike gives the dot spacing, and the
+    page is blurred by just that much and sharpened again. No spike: a
+    message and no change. Dense small text can also set it off, so it
+    is a button, never automatic.
+  - *Reduce noise* (`denoise`): OpenCV's non-local means, in bands;
+    without OpenCV a weaker median blend.
+  - *Whiten paper, remove show-through* (`clean_document`): estimates the
+    paper's brightness everywhere (`_paper`) and stretches it to white, so
+    gray paper, shadows at a book's fold and faint print showing through
+    from the back go, and the ink stays.
+  - *Remove punch holes* (`remove_punch_holes`): round dark spots of 4 to
+    8 mm within 25 mm of an edge are filled with paper colour. Only on
+    light pages (a photo is left alone). Needs OpenCV.
+  - `is_blank` is behind **One click > Skip blank pages**: a page with
+    almost no ink (faint show-through does not count) is not added.
+  All of these were tried on made-up pages and on one scan of a printed
+  box, not yet on a pile of real documents and old photos.
+- **Page view: zoom and compare.** Mouse wheel zooms at the pointer (up to
+  8 screen pixels per page pixel), dragging moves the picture (left button
+  when no tool is on, middle or right button always), and the top bar has
+  − / Fit / 1:1 / +; keys +, −, 0 and 1 do the same. `zoom` 1 means
+  "fits", `pan` is the centre as fractions, and `_page_geo` (canvas
+  position of page pixel (0, 0), screen pixels per page pixel) is what
+  every mouse tool uses to find its place on the page. Only the visible
+  part is rendered (`Page.view`). Holding **Compare** (or the C key) shows
+  `Page.original`, the scan before any repair or adjustment.
+- **Searchable PDFs** (`scan_extras.save_searchable_pdf`, on by default:
+  File > Make PDFs searchable). Windows' OCR gives every word with its
+  rectangle (`ocr_words`); the PDF is written by hand: each page is the
+  scan as a JPEG (black & white pages as 1-bit, exact) with the words
+  drawn on top in invisible text (render mode 3) in Helvetica, stretched
+  to each word's width. So a viewer can search, select and copy, and the
+  page looks exactly like the scan. Text is stored in Western (cp1252)
+  letters; anything else becomes "?". If Windows has no OCR language the
+  PDF is saved the old way and the status line says so. Checked: the file
+  opens and renders in Windows' own PDF engine and the text layer is in
+  the page; not yet tried in Acrobat or a browser by a person.
+- **One click menu** (profiles). A profile is a dict: scan settings
+  (`mode`, `dpi`, `area`: "full" / "a4" / "selection" / four numbers),
+  `split`, `straighten`, `clean` (whiten paper), `restore` (colour fix)
+  and what happens `then`: "save" (into `folder` or the quick-save folder,
+  as `format`, named `Scan_<date>_<number>`), "print" (a photocopy:
+  Windows' print dialog), "clipboard" or "pages". Four are built in
+  (`BUILTIN_PROFILES`); "Save the current settings as a profile..." adds
+  your own to `settings.json`. All scanning, button or profile, goes
+  through `ScannerApp._scan`. **Quick save** (Ctrl+Shift+S) saves all
+  pages under the next free automatic name without asking; the folder is
+  `Documents\Scans` unless File > Quick-save folder... says otherwise.
+- **Copy** (Ctrl+C, `scan_extras.copy_image`) puts the page on the
+  clipboard as a picture (CF_DIB). Its picture format is checked; the
+  actual hand-over to Windows could not be tried from the test session
+  (Windows refused clipboard access there), so it has only been seen
+  working through a stand-in.
 - **Negative** is a per-page adjustment (`adj["invert"]`), applied first in
   `apply_adjust()`, so it is undone by Reset like the others. It inverts
   the colours; it does not remove the orange mask of colour film negatives
