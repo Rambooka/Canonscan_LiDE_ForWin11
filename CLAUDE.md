@@ -235,11 +235,19 @@ Tkinter ships with Python.
     lines (outlines, letters) are left alone; "Also dark lines" takes a hair.
     A full stop looks like a speck, so it suits photos, not text. The crowd
     and line checks need OpenCV; without it more of the picture is touched.
-  - *Paint over what to remove* fills the painted area from its surroundings
-    (OpenCV's `inpaint`) when the mouse button is let go. Good for small
-    things on a plain or softly changing background; where the object
-    touches other detail, or the background has a pattern, it smears.
-    Without OpenCV this one shows a message and does nothing.
+  - *Paint over what to remove* rebuilds the painted area when the mouse
+    button is let go (`remove_object` -> `_patch_fill`): a content-aware
+    fill in the PatchMatch / Wexler manner. Every patch that touches the
+    gap looks for the most similar patch in the picture around it, the gap
+    is rebuilt from those matches, and this is repeated from a small copy
+    of the picture up to full size, so edges and texture carry on through
+    the gap. The final pixels are copied from the picture itself (real
+    grain), and `_tone_shift` evens out a remaining step in brightness.
+    It takes 2 to 8 s and runs in the background. It can only reuse what
+    is elsewhere in the picture: it will not invent a face or a hand.
+    `simple=True` is the old smooth fill (`_smooth_fill`), also the
+    fallback when there is too little picture around. Needs OpenCV;
+    without it the brush shows a message and does nothing.
   - *Undo last repair* takes back dust removal, each brush stroke, and
     crop / rotate / flip, per page (`Page.undo`, up to 40 steps or 600 MB).
 - **Negative** is a per-page adjustment (`adj["invert"]`), applied first in

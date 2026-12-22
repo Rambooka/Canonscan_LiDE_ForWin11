@@ -910,35 +910,54 @@ class ScannerApp:
             return
         x0, y0, scale = self._page_geo
         import repair
-        path = [repair.to_image_point((x - x0) / scale, (y - y0) / scale,
-                                      page.img.size, page.adj["angle"])
-                for x, y in stroke]
-        self.status.set("Filling in...")
-        self.canvas.configure(cursor="watch")
-        self.root.update_idletasks()
-        try:
-            if page.img.mode not in ("L", "RGB"):
-                page.img = page.img.convert(
-                    "L" if page.img.mode == "1" else "RGB")
-            found = repair.remove_object(page.img, path, self._brush_px())
-        except repair.RepairError as err:
+        if repair.cv2 is None:
             self.canvas.delete("brush_paint")
-            self.canvas.configure(cursor="crosshair")
             self.brush_v.set(False)
             self._on_brush()
             self.status.set("Nothing was removed.")
-            messagebox.showerror("Remove an object", str(err))
+            messagebox.showerror(
+                "Remove an object", "Removing objects needs the OpenCV "
+                "package.\n\nRun setup.bat, or: "
+                "pip install opencv-python-headless")
             return
-        self.canvas.configure(cursor="crosshair")
-        if found is None:
-            self.canvas.delete("brush_paint")
-            self.status.set("That was outside the page.")
-            return
-        box, patch = found
-        page.remember("patch", box, page.img.crop(box))
-        page.img.paste(patch, box[:2])
-        self._page_changed(page, pixels=True)
-        self.status.set("Removed. Not right? Press \"Undo last repair\".")
+        path = [repair.to_image_point((x - x0) / scale, (y - y0) / scale,
+                                      page.img.size, page.adj["angle"])
+                for x, y in stroke]
+        if page.img.mode not in ("L", "RGB"):
+            page.img = page.img.convert("L" if page.img.mode == "1" else "RGB")
+        img, width = page.img, self._brush_px()
+        self.canvas.configure(cursor="watch")
+
+        def job(progress):
+            try:
+                return repair.remove_object(img, path, width, progress)
+            except Exception as e:         # shown by done(), which tidies up
+                cs._log(f"object removal failed: {e!r}")
+                return e
+
+        def done(found):
+            if self.view == "page":
+                self.canvas.configure(
+                    cursor="crosshair" if self.brush_v.get() else "arrow")
+            if isinstance(found, Exception):
+                self.canvas.delete("brush_paint")
+                self.status.set("Nothing was removed.")
+                messagebox.showerror("Remove an object", str(found))
+                return
+            if page not in self.pages or page.img is not img:
+                return                     # the page changed meanwhile
+            if found is None:
+                self.canvas.delete("brush_paint")
+                self.status.set("That was outside the page.")
+                return
+            box, patch = found
+            page.remember("patch", box, img.crop(box))
+            img.paste(patch, box[:2])
+            self._page_changed(page, pixels=True)
+            self.status.set("Removed. Not right? Press \"Undo last repair\" "
+                            "and paint it again, a little wider.")
+        self._work("Removing it and filling the gap...", job, done,
+                   failed="Removing the object failed")
 
     def _on_hover(self, e):
         if self._brushing():

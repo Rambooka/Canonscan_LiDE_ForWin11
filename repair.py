@@ -213,43 +213,262 @@ def remove_dust(img, strength=50, dpi=300, progress=None, lines=False):
 
 # ----------------------------------------------------------- object removal ----
 
-def remove_object(img, stroke, diameter):
-    """Fill what was painted over from its surroundings.
+PATCH = 7             # side of the patches that are compared, pixels
+WORK_PIXELS = 16000   # the search runs at a size where the hole is this big
 
-    `stroke` is the brush path, a list of (x, y) in image pixels; `diameter`
-    the brush width in pixels. Returns ((x0, y0, x1, y1), patch): paste the
-    patch at the box (only the painted pixels differ from the picture).
-    None if the stroke missed the picture."""
-    if cv2 is None:
-        raise RepairError(
-            "Removing objects needs the OpenCV package.\n\n"
-            "Run setup.bat, or: pip install opencv-python-headless")
-    if img.mode not in ("RGB", "L"):
-        raise RepairError("This page cannot be repaired.")
-    diameter = max(2, int(round(diameter)))
-    r = diameter / 2
-    margin = max(24, int(diameter * 1.5))
-    xs, ys = [p[0] for p in stroke], [p[1] for p in stroke]
-    box = (max(0, int(min(xs) - r - margin)), max(0, int(min(ys) - r - margin)),
-           min(img.width, int(max(xs) + r + margin) + 1),
-           min(img.height, int(max(ys) + r + margin) + 1))
-    if box[2] - box[0] < 3 or box[3] - box[1] < 3:
+
+def _halve(img, hole):
+    """Half-size copies of a float picture (h, w, c) and its hole mask.
+
+    A small pixel is made of the known pixels under it only, and is known
+    itself when at least half of them are: a thin strip of picture between
+    the hole and something else must not vanish, or that something else
+    would seem to touch the hole and get drawn into it."""
+    ph, pw = hole.shape[0] % 2, hole.shape[1] % 2
+    if ph or pw:
+        img = np.pad(img, ((0, ph), (0, pw), (0, 0)), mode="edge")
+        hole = np.pad(hole, ((0, ph), (0, pw)), mode="edge")
+    h, w = hole.shape[0] // 2, hole.shape[1] // 2
+    known = (~hole).astype(np.float32)
+    share = known.reshape(h, 2, w, 2).sum(axis=(1, 3))
+    small = (img * known[..., None]).reshape(h, 2, w, 2, -1).sum(axis=(1, 3))
+    return ((small / np.maximum(share, 1)[..., None]).astype(np.float32),
+            share < 2)
+
+
+def _patch_level(img, hole, nnf, rng, rounds):
+    """One size of the patch-matching fill: (picture, matches) or None.
+
+    Every patch that touches the hole looks for the patch outside the hole
+    that is most like it (`nnf`, its centre per pixel); the hole is then
+    rebuilt from what those matches say each of its pixels should be, and
+    the search is repeated on the result. Matches are found the PatchMatch
+    way: try what a neighbour found, shifted along; try at random around
+    the best so far, ever closer."""
+    r = PATCH // 2
+    h, w, ch = img.shape
+    near = cv2.dilate(hole.astype(np.uint8),
+                      np.ones((PATCH, PATCH), np.uint8)) > 0
+    valid = ~near                      # patches made of known pixels only
+    vy, vx = np.nonzero(valid)
+    if len(vy) < 4 * PATCH * PATCH:
+        return None                    # nothing left to copy from
+    ty, tx = np.nonzero(near)
+    n = len(ty)
+    idx = np.full((h, w), -1, np.int32)
+    idx[ty, tx] = np.arange(n)
+    wp = w + 2 * r
+    oy, ox = np.mgrid[-r:r + 1, -r:r + 1]
+    offs = (oy * wp + ox).ravel()
+    tbase = (ty + r) * wp + tx + r
+    if nnf is None:
+        pick = rng.integers(0, len(vy), n)
+        sy, sx = vy[pick], vx[pick]
+    else:
+        sy, sx = nnf[ty, tx, 0].copy(), nnf[ty, tx, 1].copy()
+        bad = sy < 0                   # had no match at the size below
+        bad |= ~valid[np.maximum(sy, 0), np.maximum(sx, 0)]
+        if bad.any():
+            pick = rng.integers(0, len(vy), int(bad.sum()))
+            sy[bad], sx[bad] = vy[pick], vx[pick]
+    hy, hx = np.nonzero(hole)
+    img = img.copy()
+    cost = np.zeros(n, np.float32)
+    # What a patch knows for sure (pixels outside the hole) counts for more
+    # than what is only a guess so far.
+    sure = np.where(np.pad(hole, r).reshape(-1)[tbase[:, None] + offs],
+                    0.3, 1.0).astype(np.float32)
+
+    def padded():
+        return np.pad(img, ((r, r), (r, r), (0, 0)), mode="edge").reshape(
+            -1, ch)
+
+    def vote(flat, weight):
+        acc = np.zeros((len(hy), ch), np.float32)
+        total = np.zeros(len(hy), np.float32)
+        for dy in range(-r, r + 1):
+            for dx in range(-r, r + 1):
+                qy, qx = hy - dy, hx - dx
+                ok = (qy >= 0) & (qy < h) & (qx >= 0) & (qx < w)
+                j = idx[qy[ok], qx[ok]]
+                src = (sy[j] + dy + r) * wp + sx[j] + dx + r
+                wj = weight[j]
+                acc[ok] += flat[src] * wj[:, None]
+                total[ok] += wj
+        img[hy, hx] = acc / total[:, None]
+
+    if nnf is not None:                # a first guess from the size below
+        vote(padded(), np.ones(n, np.float32))
+    for _ in range(rounds):
+        flat = padded()
+        mine = flat[tbase[:, None] + offs]
+
+        def cost_of(sel, cy, cx):
+            d = flat[((cy + r) * wp + cx + r)[:, None] + offs] - mine[sel]
+            return np.einsum("ijk,ijk,ij->i", d, d, sure[sel])
+
+        def attempt(sel, cy, cx):
+            if len(sel):
+                c = cost_of(sel, cy, cx)
+                better = c < cost[sel]
+                s = sel[better]
+                sy[s], sx[s], cost[s] = cy[better], cx[better], c[better]
+
+        everyone = np.arange(n)
+        cost[:] = cost_of(everyone, sy, sx)
+        for sweep in range(2):
+            for jump in ((1, 2, 4) if sweep == 0 else (1,)):
+                for dy, dx in ((0, jump), (0, -jump), (jump, 0), (-jump, 0)):
+                    ny, nx = ty - dy, tx - dx
+                    ok = (ny >= 0) & (ny < h) & (nx >= 0) & (nx < w)
+                    j = idx[np.clip(ny, 0, h - 1), np.clip(nx, 0, w - 1)]
+                    cy, cx = sy[j] + dy, sx[j] + dx
+                    ok &= (j >= 0) & (cy >= 0) & (cy < h) & (cx >= 0) & (cx < w)
+                    sel = np.nonzero(ok)[0]
+                    sel = sel[valid[cy[sel], cx[sel]]]
+                    attempt(sel, cy[sel], cx[sel])
+            reach = max(h, w) // (2 if sweep == 0 else 8)
+            while reach >= 1:
+                cy = np.clip(sy + rng.integers(-reach, reach + 1, n), 0, h - 1)
+                cx = np.clip(sx + rng.integers(-reach, reach + 1, n), 0, w - 1)
+                sel = np.nonzero(valid[cy, cx])[0]
+                attempt(sel, cy[sel], cx[sel])
+                reach //= 2
+        # the better a match, the more its opinion counts
+        soft = float(np.percentile(cost, 75)) + 1e-3
+        vote(flat, np.exp(-cost / soft).astype(np.float32) + 1e-6)
+    found = np.full((h, w, 2), -1, np.int32)
+    found[ty, tx, 0], found[ty, tx, 1] = sy, sx
+    return img, found, near
+
+
+def _tone_shift(img, hole):
+    """How much to lighten or darken the fill, per pixel, so that it meets
+    its surroundings without a step in brightness or colour.
+
+    Pieces copied from elsewhere can be a shade off. Along the rim, compare
+    the fill just inside with the picture just outside; where they are the
+    same thing (a small difference) take that difference, and spread it
+    smoothly over the hole. Big differences are real edges: left alone."""
+    h, w, ch = img.shape
+    inside = hole.astype(np.float32)
+    outside = 1 - inside
+
+    def mean(weight):
+        m = cv2.blur(img * weight[..., None], (9, 9)).reshape(h, w, ch)
+        return m / np.maximum(cv2.blur(weight, (9, 9)), 1e-3)[..., None]
+
+    ring = (cv2.dilate(hole.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+            ) & ~hole
+    step = mean(outside) - mean(inside)
+    alike = ring & (np.abs(step).max(axis=2) < 24)
+    if alike.sum() < 0.3 * ring.sum():
         return None
-    mask = Image.new("L", (box[2] - box[0], box[3] - box[1]), 0)
-    d = ImageDraw.Draw(mask)
-    pts = [(x - box[0], y - box[1]) for x, y in stroke]
-    if len(pts) > 1:
-        d.line(pts, fill=255, width=diameter, joint="curve")
-    for x, y in pts:
-        d.ellipse((x - r, y - r, x + r, y + r), fill=255)
+    coded = np.full((h, w, ch), 128, np.uint8)
+    coded[alike] = np.clip(step[alike] * 2 + 128.5, 0, 255)
+    unknown = (hole | (ring & ~alike)).astype(np.uint8) * 255
+    spread = cv2.inpaint(coded if ch > 1 else coded[..., 0], unknown, 5,
+                         cv2.INPAINT_TELEA).reshape(h, w, ch)
+    shift = cv2.GaussianBlur((spread.astype(np.float32) - 128) / 2, (0, 0),
+                             2).reshape(h, w, ch)
+    shift[~hole] = 0
+    return shift
+
+
+def _patch_fill(src, hole, progress=None):
+    """Fill the hole of a picture (h, w, c) uint8 with matching pieces of
+    the rest of it. None when there is too little picture left to use."""
+    rng = np.random.default_rng(7)
+    hf, wf, ch = src.shape
+    full = src.astype(np.float32)
+    count = int(hole.sum())
+    scale = min(1.0, math.sqrt(WORK_PIXELS / count))
+    if scale < 1:                      # search on a smaller copy
+        size = (max(16, round(wf * scale)), max(16, round(hf * scale)))
+        known = (~hole).astype(np.float32)
+        share = cv2.resize(known, size, interpolation=cv2.INTER_AREA)
+        work = cv2.resize(full * known[..., None], size,
+                          interpolation=cv2.INTER_AREA).reshape(
+            size[1], size[0], ch) / np.maximum(share, 1e-3)[..., None]
+        whole = share < 0.5
+        if not whole.any():
+            whole = share < 0.999
+    else:
+        work, whole = full, hole
+    levels = [(work, whole)]
+    while (min(levels[-1][1].shape) >= 64 and levels[-1][1].sum() > 600
+           and len(levels) < 6):
+        levels.append(_halve(*levels[-1]))
+    img, hl = levels[-1]
+    first = cv2.inpaint(np.clip(img, 0, 255).astype(np.uint8),
+                        hl.astype(np.uint8) * 255, 3, cv2.INPAINT_TELEA)
+    img = img.copy()
+    img[hl] = first.reshape(img.shape)[hl]
+    nnf = None
+    for depth in range(len(levels) - 1, -1, -1):
+        base, hl = levels[depth]
+        if nnf is not None:            # carry the matches up one size
+            yy, xx = np.indices(hl.shape)
+            nnf = 2 * nnf[np.minimum(yy // 2, nnf.shape[0] - 1),
+                          np.minimum(xx // 2, nnf.shape[1] - 1)]
+            none = nnf[..., 0] < 0
+            nnf[..., 0] = np.minimum(nnf[..., 0] + yy % 2, hl.shape[0] - 1)
+            nnf[..., 1] = np.minimum(nnf[..., 1] + xx % 2, hl.shape[1] - 1)
+            nnf[none] = -1
+            img = base
+        rounds = 8 if depth == len(levels) - 1 else 4 if depth else 3
+        done = _patch_level(img, hl, nnf, rng, rounds)
+        if done is None:
+            return None
+        img, nnf, near = done
+        if progress:
+            progress(90 * (len(levels) - depth) / len(levels))
+    # Build the answer at full size from the picture itself: each pixel is
+    # copied from where its match (and those of its neighbours) points, so
+    # the fill has the real grain and texture; it only blends at the seams
+    # between pieces that come from different places.
+    hw, ww = hl.shape
+    fy, fx = hf / hw, wf / ww
+    yy, xx = np.indices(hl.shape)
+    offy = (nnf[..., 0] - yy) * fy
+    offx = (nnf[..., 1] - xx) * fx
+    hy, hx = np.nonzero(hole)
+    acc = np.zeros((len(hy), ch), np.float32)
+    cnt = np.zeros(len(hy), np.float32)
+    step = max(1, int(round(max(fy, fx) / 2)))
+    for a in range(-2, 3):
+        for b in range(-2, 3):
+            qy = np.clip(hy - a * step, 0, hf - 1)
+            qx = np.clip(hx - b * step, 0, wf - 1)
+            wy = np.minimum((qy / fy).astype(np.intp), hw - 1)
+            wx = np.minimum((qx / fx).astype(np.intp), ww - 1)
+            py = hy + np.rint(offy[wy, wx]).astype(np.intp)
+            px = hx + np.rint(offx[wy, wx]).astype(np.intp)
+            ok = near[wy, wx] & (py >= 0) & (py < hf) & (px >= 0) & (px < wf)
+            sel = np.nonzero(ok)[0]
+            sel = sel[~hole[py[sel], px[sel]]]
+            acc[sel] += full[py[sel], px[sel]]
+            cnt[sel] += 1
+    rough = cv2.resize(img, (wf, hf), interpolation=cv2.INTER_CUBIC).reshape(
+        hf, wf, ch)[hy, hx]
+    got = cnt > 0
+    rough[got] = acc[got] / cnt[got][:, None]
+    shift = _tone_shift(img, hl)
+    if shift is not None:
+        rough += cv2.resize(shift, (wf, hf), interpolation=cv2.INTER_LINEAR
+                            ).reshape(hf, wf, ch)[hy, hx]
+    out = src.copy()
+    out[hy, hx] = np.clip(rough + 0.5, 0, 255).astype(np.uint8)
+    return out
+
+
+def _smooth_fill(src, mask, diameter):
+    """The simple fill: grow the surroundings inwards and add their grain.
+    Used when there is too little picture around to copy from."""
     m = np.asarray(mask)
-    if not m.any():
-        return None
-    src = np.asarray(img.crop(box))
     reach = float(max(3, min(12, diameter / 6)))
-    # The fill grows inwards from the rim of the painted area. Where the
-    # brush touched something else (a letter, a twig), that would smear in
-    # too: leave out the bits of the rim that are unlike the rest of it.
+    # Where the brush touched something else (a letter, a twig), that would
+    # smear in too: leave out the bits of the rim that are unlike the rest.
     rim = (np.asarray(mask.filter(ImageFilter.MaxFilter(
         2 * max(4, min(15, diameter // 4)) + 1))) > 0) & (m == 0)
     source = m
@@ -266,9 +485,6 @@ def remove_object(img, stroke, diameter):
             source = np.where(odd, 255, m).astype(np.uint8)
     out = cv2.inpaint(src, source, reach, cv2.INPAINT_TELEA)
     out[m == 0] = src[m == 0]              # change the painted pixels only
-
-    # The fill is smooth; a scan is not. Give it the grain of the ring
-    # around it so it does not stand out as a plastic patch.
     ring = (np.asarray(mask.filter(ImageFilter.MaxFilter(
         2 * min(12, max(2, diameter // 3)) + 1))) > 0) & (m == 0)
     if ring.sum() > 50:
@@ -286,6 +502,57 @@ def remove_object(img, stroke, diameter):
             else:
                 f[inside] += noise[inside]
             out = np.clip(f + 0.5, 0, 255).astype(np.uint8)
+    return out
+
+
+def remove_object(img, stroke, diameter, progress=None, simple=False):
+    """Remove what was painted over and fill the gap convincingly.
+
+    `stroke` is the brush path, a list of (x, y) in image pixels; `diameter`
+    the brush width in pixels. Returns ((x0, y0, x1, y1), patch): paste the
+    patch at the box (only the painted pixels differ from the picture).
+    None if the stroke missed the picture.
+
+    The gap is rebuilt from matching pieces of the picture around it
+    (_patch_fill), so texture, grain and edges carry on through it.
+    `simple` uses the plain smooth fill instead."""
+    if cv2 is None:
+        raise RepairError(
+            "Removing objects needs the OpenCV package.\n\n"
+            "Run setup.bat, or: pip install opencv-python-headless")
+    if img.mode not in ("RGB", "L"):
+        raise RepairError("This page cannot be repaired.")
+    diameter = max(2, int(round(diameter)))
+    r = diameter / 2
+    xs, ys = [p[0] for p in stroke], [p[1] for p in stroke]
+    span = max(max(xs) - min(xs), max(ys) - min(ys)) + diameter
+    # room around it to find matching pieces in
+    margin = int(max(96, min(700, span)) + diameter)
+    box = (max(0, int(min(xs) - r - margin)), max(0, int(min(ys) - r - margin)),
+           min(img.width, int(max(xs) + r + margin) + 1),
+           min(img.height, int(max(ys) + r + margin) + 1))
+    if box[2] - box[0] < 3 or box[3] - box[1] < 3:
+        return None
+    mask = Image.new("L", (box[2] - box[0], box[3] - box[1]), 0)
+    d = ImageDraw.Draw(mask)
+    pts = [(x - box[0], y - box[1]) for x, y in stroke]
+    if len(pts) > 1:
+        d.line(pts, fill=255, width=diameter, joint="curve")
+    for x, y in pts:
+        d.ellipse((x - r, y - r, x + r, y + r), fill=255)
+    if not np.asarray(mask).any():
+        return None
+    src = np.asarray(img.crop(box))
+    out = None
+    if not simple:
+        planes = src if src.ndim == 3 else src[..., None]
+        out = _patch_fill(planes, np.asarray(mask) > 0, progress)
+        if out is not None:
+            out = out.reshape(src.shape)
+    if out is None:
+        out = _smooth_fill(src, mask, diameter)
+    if progress:
+        progress(100)
     return box, Image.fromarray(out, img.mode)
 
 
