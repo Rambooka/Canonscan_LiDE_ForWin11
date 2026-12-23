@@ -191,8 +191,17 @@ Tkinter ships with Python.
   most uniform edge of the image.
 - **Use `--demo` to test GUI changes.** `demo_scan()` has the same signature
   as `scan()` and needs no scanner or driver.
-- **Preview is always a full-bed 75 dpi colour scan.** `detect_content()`
-  (the Auto-select button) assumes that.
+- **Preview is a full-bed 75 dpi scan in the chosen scan type**
+  (`start_preview`): colour for Color, gray for Gray and Black & white.
+  Black & white is cut from the gray preview at the level a scan uses
+  (`BW_THRESHOLD`), as is the live picture of a black & white scan. The
+  scan is kept as it came (`preview_raw`); `_show_preview` makes the
+  picture on the glass from it, and `_on_mode` redoes that when the Mode
+  box or a document-type button changes the type, so no new preview is
+  needed, except to get colour after a gray preview (the status line says
+  so). Tested with the simulated scanner only. `detect_content()` (the
+  Auto-select button) works on the kept scan, not on the black & white
+  picture.
 - **Never kill `scanimage.exe` mid-scan.** On the LiDE 20 it leaves the
   carriage parked mid-bed with the lamp on. On the LiDE 70 it is worse: a
   1200 dpi scan ended by force left the scanner's controller stuck (every

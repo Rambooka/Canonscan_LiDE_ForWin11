@@ -196,7 +196,9 @@ class ScannerApp:
         self.backend = cs.demo_scan if demo else cs.scan
         self.cfg = self._load_settings()
         self.model = cs.MODELS.get(self.cfg.get("scanner"), cs.DEFAULT_MODEL)
-        self.preview = None            # full-bed preview image (RGB)
+        self.preview = None            # full-bed preview as shown (RGB)
+        self.preview_raw = None        # the same as it was scanned (RGB or L)
+        self._live_bw = False          # show the live picture black & white
         self.sel = list(self.cfg.get("sel", [0.0, 0.0, 210.0, 297.0]))
         self.pages = []                # list of Page
         self.current = None            # selected page index
@@ -239,6 +241,7 @@ class ScannerApp:
         self._load_adjust(None)
         root.protocol("WM_DELETE_WINDOW", self._on_close)
         self._build_menu()
+        self.mode_v.trace_add("write", self._on_mode)
         root.bind("<F5>", lambda e: self.start_preview())
         root.bind("<F6>", lambda e: self.start_scan())
         for key in ("s", "S"):             # "S": with Caps Lock on
@@ -1060,8 +1063,11 @@ class ScannerApp:
         x0, y0 = round(l * s), round(t * s)
         pw = max(1, min(round(w * s), self.bw - x0))
         ph = max(1, min(round(h * s * fraction), self.bh - y0))
-        self._live_photo = ImageTk.PhotoImage(
-            picture.convert("RGB").resize((pw, ph), Image.BILINEAR))
+        picture = picture.resize((pw, ph), Image.BILINEAR)
+        if self._live_bw:              # as the page will look
+            picture = picture.convert("L").point(
+                lambda v: 255 if v >= cs.BW_THRESHOLD else 0)
+        self._live_photo = ImageTk.PhotoImage(picture.convert("RGB"))
         c.itemconfigure(self.live_item, image=self._live_photo)
         c.coords(self.live_item, self.ox + x0, self.oy + y0)
         if fraction < 1:               # where the carriage is
@@ -1166,7 +1172,8 @@ class ScannerApp:
         if self.preview is None:
             messagebox.showinfo("Auto-select", "Run a preview first.")
             return
-        box = cs.detect_content(self.preview, self.model.bed)
+        box = cs.detect_content(self.preview_raw.convert("RGB"),
+                                self.model.bed)
         if box is None:
             messagebox.showinfo("Auto-select",
                                 "Could not find anything on the glass.")
@@ -1518,6 +1525,7 @@ class ScannerApp:
         """Switch the window to `model`: its glass size and resolutions."""
         if model is not self.model:
             self.preview = None            # that was another scanner's glass
+            self.preview_raw = None
         self.model = model
         self.scanner_v.set(model.name)
         self.dpi_cb.configure(values=[str(d) for d in model.dpis])
@@ -1763,25 +1771,59 @@ class ScannerApp:
             self.stop_btn.configure(state="disabled")
             self.status.set("Stopping - waiting for the scanner to park...")
 
+    def _show_preview(self):
+        """Make the preview picture look like the chosen scan type: colour,
+        gray, or black & white (cut at the same gray level as a scan)."""
+        raw = self.preview_raw
+        if raw is None:
+            return
+        kind = cs.MODES.get(self.mode_v.get(), "Color")
+        img = raw
+        if kind != "Color" and img.mode != "L":
+            img = img.convert("L")
+        if kind == "Lineart":
+            img = img.point(lambda v: 255 if v >= cs.BW_THRESHOLD else 0)
+        self.preview = img.convert("RGB")
+
+    def _on_mode(self, *_):
+        """The scan type changed: show the preview that way at once. Colour
+        cannot be made from a gray preview; that needs a new one."""
+        if self.preview_raw is None:
+            return
+        self._show_preview()
+        if self.view == "glass" and not self.busy:
+            self._redraw()
+        if (cs.MODES.get(self.mode_v.get()) == "Color"
+                and self.preview_raw.mode != "RGB"):
+            self.status.set("This preview was made in gray. Press Preview "
+                            "again to see it in colour.")
+
     def start_preview(self):
+        """Scan the whole glass quickly, in the chosen scan type."""
         model = self.model
 
         area = (0, 0) + model.bed
+        kind = cs.MODES.get(self.mode_v.get(), "Color")
+        # black & white is cut from a gray scan, as a real scan is
+        mode = "Color" if kind == "Color" else "Gray"
+        self._live_bw = kind == "Lineart"
 
         def job(progress):
             return self.backend(
-                "Color", 75, area, progress, model=model, cancel=self._cancel,
+                mode, 75, area, progress, model=model, cancel=self._cancel,
                 live=lambda pic, part: self._on_live(area, pic, part))
 
         def done(img):
-            self.preview = img.convert("RGB")
+            self.preview_raw = img if img.mode in ("RGB", "L") else \
+                img.convert("L")
+            self._show_preview()
             self.view = "glass"
             self._mark_view()
             self._redraw()
             self.status.set("Preview ready. Drag on the glass to pick an area.")
         self.set_view("glass")
         self._work("Previewing the whole glass...", job, done, timed=True,
-                   eta=cs.estimate_time(model, "Color", 75))
+                   eta=cs.estimate_time(model, mode, 75))
 
     def start_scan(self):
         self._scan(self.mode_v.get(), int(self.dpi_v.get()),
@@ -1793,6 +1835,7 @@ class ScannerApp:
         """Scan and add the result as pages; after(new pages) runs then."""
         mode = cs.MODES[mode_name]
         bw = mode == "Lineart"       # scanned in gray, thresholded per page
+        self._live_bw = bw
         model = self.model
         skip = bool(self.cfg.get("skip_blank"))
 
