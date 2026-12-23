@@ -1,0 +1,22 @@
+
+All options specific to device `canon_lide70':
+  Scan Mode:
+    --threshold 0..100% (in steps of 1) [inactive]
+        Select minimum-brightness to get a white point
+    --mode Color|Gray|Lineart [Color]
+        Selects the scan mode (e.g., lineart, monochrome, or color).
+    --resolution 75|150|300|600|1200dpi [600]
+        Sets the resolution of the scanned image.
+    --non-blocking[=(yes|no)] [inactive]
+        Use non-blocking IO for sane_read() if supported by the frontend.
+  Geometry:
+    -l 0..216.069mm [0]
+        Top-left x position of scan area.
+    -t 0..297mm [0]
+        Top-left y position of scan area.
+    -x 0..216.069mm [80]
+        Width of scan-area.
+    -y 0..297mm [100]
+        Height of scan-area.
+
+Output format is not set, using pnm as a default.

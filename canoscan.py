@@ -42,7 +42,10 @@ MIN_MM = 5.0                         # smallest selectable area
 MODES = {"Color": "Color", "Gray": "Gray", "Black & white": "Lineart"}
 # Resolutions offered. Some scanners go to 2400 or 4800 dpi, but a full page
 # at 2400 dpi is 1.7 GB in memory, so the app stops at 1200.
-DPIS = [75, 100, 150, 200, 300, 600, 1200]
+DPIS = [75, 100, 150, 200, 300, 600, 1200, 2400, 4800]
+NORMAL_DPI = 1200                    # above this only when asked for
+HIGH_DPI = {"on": False}             # see allow_high_dpi()
+MAX_SCAN_BYTES = 700e6               # a larger picture is refused
 PAPER = {                            # name -> (width mm, height mm)
     "Full bed": (BED_W, BED_H),
     "A4": (210, 297),
@@ -81,9 +84,22 @@ class Scanner:
         self.hwid = scanner_models.hwid(product_id)
         self.tested = key in scanner_models.TESTED
         self.bed = (BED_W, BED_H)            # glass size, mm
-        self.dpis = [75, 150, 300, 600, 1200]
+        self.all_dpis = [75, 150, 300, 600, 1200]
         self.known = False     # True once bed and dpis are the driver's own
         self.errors = ()       # driver messages that mean "scanner was lost"
+        self.options = None    # what the driver offers (parse_options)
+        self.glass = None      # the bed of the normal source (use_source)
+        self.areas = {}        # {other scan source: (width, height) in mm}
+
+    @property
+    def dpis(self):
+        """The resolutions on offer: above 1200 dpi only when allowed."""
+        return [d for d in self.all_dpis
+                if d <= NORMAL_DPI or HIGH_DPI["on"]]
+
+    @dpis.setter
+    def dpis(self, values):
+        self.all_dpis = list(values)
 
     def nearest_dpi(self, dpi):
         return min((d for d in self.dpis if d >= dpi), default=self.dpis[-1])
@@ -117,11 +133,132 @@ def _load_caps():
     for key, c in saved.items():
         m = MODELS.get(key)
         try:
-            if m and not m.known and c["dpis"]:
+            if m and c["dpis"] and (not m.known or "options" in c):
                 m.bed = (float(c["bed"][0]), float(c["bed"][1]))
                 m.dpis, m.known = [int(d) for d in c["dpis"]], True
+            if m and isinstance(c.get("options"), dict):
+                m.options = c["options"]
+                m.areas = {k: (float(v[0]), float(v[1]))
+                           for k, v in c.get("areas", {}).items()}
         except (KeyError, TypeError, ValueError, IndexError):
             pass
+
+
+def allow_high_dpi(on):
+    """Offer 2400 and 4800 dpi where the driver has them. A whole page at
+    2400 dpi is 1.7 GB, so they are for small areas only."""
+    HIGH_DPI["on"] = bool(on)
+
+
+def parse_options(text) -> dict:
+    """What a driver offers, read from `scanimage -A`:
+    {option: {"kind": "list" | "range" | "bool" | "other", "values": [...],
+    "lo": .., "hi": .., "vector": bool, "now": current value or "inactive"}}"""
+    found = {}
+    if "specific to device" in text:       # skip scanimage's own options
+        text = text.split("specific to device", 1)[1]
+    for line in text.splitlines():
+        m = re.match(r"^\s+--([a-z0-9][a-z0-9-]*)(.*)$", line)
+        if not m:
+            continue
+        spec = m.group(2).rstrip()
+        flag = re.search(r"\s\[(inactive|hardware|read-only|advanced)\]$", spec)
+        if flag:
+            spec = spec[:flag.start()]
+        now = re.search(r"\s\[([^\[\]]*)\]$", spec)
+        if now:
+            spec = spec[:now.start()]
+        spec = spec.strip()
+        opt = {"kind": "other", "now": now.group(1) if now else None,
+               "flag": flag.group(1) if flag else ""}
+        rng = re.match(r"^(-?\d+(?:\.\d+)?)\.\.(-?\d+(?:\.\d+)?)", spec)
+        if spec.startswith("[=("):
+            opt["kind"] = "bool"
+        elif rng:
+            opt.update(kind="range", lo=float(rng.group(1)),
+                       hi=float(rng.group(2)), vector=",..." in spec)
+        elif spec and not spec.startswith("<"):
+            values = []
+            for v in spec.split("|"):
+                num = re.match(r"^(-?\d+(?:\.\d+)?)[A-Za-z%]*$", v.strip())
+                values.append(num.group(1) if num else v.strip())
+            opt.update(kind="list", values=values)
+        found[m.group(1)] = opt
+    return found
+
+
+def _ask(model, *args):
+    """What scanimage prints for `-A` (all the driver's options), with the
+    given options set first. The scanner must be connected."""
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    _wait_home()               # the scanner is busy until then
+    r = subprocess.run([str(SCANIMAGE), "-d", model.backend, *args, "-A"],
+                       env=_env(), capture_output=True, text=True,
+                       cwd=str(LOG_DIR), creationflags=NO_WINDOW, timeout=180)
+    return r.stdout + r.stderr
+
+
+def _area_of(text):
+    """(width, height) in mm of the area a driver offers, or None; rounded
+    down to 0.1 mm so the app never asks for more than there is."""
+    wide = re.search(r"^\s*-x\s+[\d.]+\.\.([\d.]+)mm", text, re.M)
+    high = re.search(r"^\s*-y\s+[\d.]+\.\.([\d.]+)mm", text, re.M)
+    if not (wide and high):
+        return None
+    return tuple(int(float(m.group(1)) * 10) / 10 for m in (wide, high))
+
+
+def _save_caps(model):
+    try:
+        saved = json.loads(CAPS_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        saved = {}
+    saved[model.key] = {"bed": list(model.glass or model.bed),
+                        "dpis": model.all_dpis, "options": model.options,
+                        "areas": {k: list(v) for k, v in model.areas.items()}}
+    try:
+        CAPS_FILE.write_text(json.dumps(saved, indent=1), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def sources(model):
+    """The places this scanner can scan from, the normal one first; a list
+    of one or none for a scanner with only its glass."""
+    o = (model.options or {}).get("source", {})
+    values = list(o.get("values", ()))
+    if o.get("now") in values:
+        values.remove(o["now"])
+        values.insert(0, o["now"])
+    return values
+
+
+def use_source(model, source="", demo=False) -> bool:
+    """Make model.bed the area that `source` covers: the glass, or the
+    smaller window of a film unit, which the driver is asked for once.
+    False if the driver gave no clear answer; the glass then stays."""
+    if model.glass is None:
+        model.glass = model.bed
+    if not source or source == (sources(model) or [source])[0]:
+        model.bed = model.glass
+        return True
+    if source not in model.areas:
+        area = DEMO_FILM if demo else None
+        if not demo and driver_installed():
+            out = _ask(model, "--source", source)
+            area = _area_of(out)
+            if not area:
+                _log(f"could not read the area of '{source}': "
+                     + " | ".join(out.strip().splitlines()[-3:]))
+        if not area:
+            model.bed = model.glass
+            return False
+        model.areas[source] = area
+        _log(f"{model.name}, {source}: {area[0]} x {area[1]} mm")
+        if not demo:
+            _save_caps(model)
+    model.bed = tuple(model.areas[source])
+    return True
 
 
 _load_caps()
@@ -190,16 +327,11 @@ def read_caps(model) -> bool:
     Returns False, leaving the defaults, if the driver's answer is unclear."""
     if not driver_installed():
         return False
-    LOG_DIR.mkdir(parents=True, exist_ok=True)
-    _wait_home()               # the scanner is busy until then
-    r = subprocess.run([str(SCANIMAGE), "-d", model.backend, "-A"], env=_env(),
-                       capture_output=True, text=True, cwd=str(LOG_DIR),
-                       creationflags=NO_WINDOW, timeout=180)
-    out = r.stdout + r.stderr
+    out = _ask(model)
+    options = parse_options(out)
     res = re.search(r"--resolution\s+(\S+?)dpi", out)
-    wide = re.search(r"^\s*-x\s+[\d.]+\.\.([\d.]+)mm", out, re.M)
-    high = re.search(r"^\s*-y\s+[\d.]+\.\.([\d.]+)mm", out, re.M)
-    if not (res and wide and high):
+    bed = _area_of(out)
+    if not (res and bed):
         _log(f"could not read what the {model.name} can do: "
              + " | ".join(out.strip().splitlines()[-3:]))
         return False
@@ -212,20 +344,11 @@ def read_caps(model) -> bool:
                        if int(v) <= DPIS[-1]})
     if not dpis:
         return False
-    # round down to 0.1 mm so the app never asks for more than the glass
-    model.bed = tuple(int(float(m.group(1)) * 10) / 10 for m in (wide, high))
-    model.dpis, model.known = dpis, True
-    _log(f"{model.name}: glass {model.bed[0]} x {model.bed[1]} mm, "
-         f"{dpis} dpi (from the driver)")
-    try:
-        saved = json.loads(CAPS_FILE.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        saved = {}
-    saved[model.key] = {"bed": list(model.bed), "dpis": dpis}
-    try:
-        CAPS_FILE.write_text(json.dumps(saved, indent=1), encoding="utf-8")
-    except OSError:
-        pass
+    model.bed = model.glass = bed
+    model.dpis, model.known, model.options = dpis, True, options
+    _log(f"{model.name}: glass {bed[0]} x {bed[1]} mm, {dpis} dpi, "
+         f"options {sorted(options)} (from the driver)")
+    _save_caps(model)
     return True
 
 
@@ -321,8 +444,10 @@ class _Live:
         self.show, self.crop = show, crop
         self.height = self.rows = 0
 
-    def begin(self, width, height, channels):
-        self.width, self.height, self.rowbytes = width, height, width * channels
+    def begin(self, width, height, channels, bits=8):
+        self.width, self.height, self.bits = width, height, bits
+        self.rowbytes = (width + 7) // 8 if bits == 1 else \
+            width * channels * bits // 8
         self.mode = "RGB" if channels == 3 else "L"
         k = min(1.0, LIVE_SIDE / max(width, height))
         self.pw, self.ph = max(1, round(width * k)), max(1, round(height * k))
@@ -349,9 +474,14 @@ class _Live:
         y1 = min(self.ph, (self.rows + n) * self.ph // self.height)
         if y1 <= self.drawn:           # not enough rows for one line yet
             return
-        strip = Image.frombuffer(self.mode, (self.width, n),
-                                 bytes(self.pending[:n * self.rowbytes]),
-                                 "raw", self.mode, 0, 1)
+        raw = bytes(self.pending[:n * self.rowbytes])
+        if self.bits == 1:             # a bitmap: a set bit is black
+            strip = Image.frombuffer("1", (self.width, n), raw, "raw",
+                                     "1;I", 0, 1).convert("L")
+        else:                          # of 16 bits, the upper eight
+            strip = Image.frombuffer(
+                self.mode, (self.width, n),
+                raw[0::2] if self.bits == 16 else raw, "raw", self.mode, 0, 1)
         self.img.paste(strip.resize((self.pw, y1 - self.drawn), Image.BOX),
                        (0, self.drawn))
         del self.pending[:n * self.rowbytes]
@@ -411,6 +541,37 @@ def _open_shared(path):
 
 
 _PNM_HEAD = re.compile(rb"P([56])\s+(?:#[^\n]*\n\s*)*(\d+)\s+(\d+)\s+(\d+)\s")
+_PBM_HEAD = re.compile(rb"P4\s+(?:#[^\n]*\n\s*)*(\d+)\s+(\d+)\s")
+
+
+def _pnm_layout(head):
+    """Of a PNM file's first bytes: (where the pixels start, width, height,
+    channels, bits per sample). None while the header is not all there yet,
+    False if it is no picture this app can follow."""
+    if head[:2] == b"P4":
+        m = _PBM_HEAD.match(head)
+        return m and (m.end(), int(m.group(1)), int(m.group(2)), 1, 1)
+    m = _PNM_HEAD.match(head)
+    if not m:
+        return False if len(head) > 4096 else None
+    bits = {b"255": 8, b"65535": 16}.get(m.group(4))
+    if not bits:
+        return False
+    return (m.end(), int(m.group(2)), int(m.group(3)),
+            3 if m.group(1) == b"6" else 1, bits)
+
+
+def _read_deep(path):
+    """A 16-bit PNM file as a numpy array (height, width, channels)."""
+    import numpy as np
+    with open(path, "rb") as f:
+        data = f.read()
+    lay = _pnm_layout(data[:4096])
+    if not lay or lay[4] != 16:
+        raise ScanError("The scanner did not deliver 16-bit data.")
+    off, w, h, ch, _ = lay
+    return np.frombuffer(data, ">u2", w * h * ch, off).reshape(
+        h, w, ch).astype(np.uint16)
 _parking = []      # threads of scans whose scan bar is still on its way home
 
 
@@ -474,12 +635,13 @@ def _watch_size(proc, pnm, complete):
         try:
             if need is None:
                 with open(pnm, "rb") as f:
-                    m = _PNM_HEAD.match(f.read(512))
-                if m:
-                    if m.group(4) != b"255":
-                        return
-                    need = m.end() + int(m.group(2)) * int(m.group(3)) * (
-                        3 if m.group(1) == b"6" else 1)
+                    lay = _pnm_layout(f.read(512))
+                if lay is False:
+                    return
+                if lay:
+                    off, w, h, ch, bits = lay
+                    need = off + h * ((w + 7) // 8 if bits == 1
+                                      else w * ch * bits // 8)
             elif os.path.getsize(pnm) >= need:
                 complete.set()
                 return
@@ -512,17 +674,14 @@ def _follow(view, proc, pnm, spool_size, started, on_rows, complete=None):
                 data = f.read(4 << 20) or b""
             if data and not view.height:       # still in the PNM header
                 head += data
-                m = _PNM_HEAD.match(head)
-                if not m:
-                    if len(head) > 4096:
-                        return                  # not a picture we can follow
+                lay = _pnm_layout(head)
+                if lay is False:
+                    return                      # not a picture we can follow
+                if not lay:
                     data = b""
-                elif m.group(4) != b"255":
-                    return
                 else:
-                    view.begin(int(m.group(2)), int(m.group(3)),
-                               3 if m.group(1) == b"6" else 1)
-                    data = head[m.end():]
+                    view.begin(*lay[1:])
+                    data = head[lay[0]:]
             if data and view.height:
                 view.feed(data)
                 if on_rows:
@@ -612,9 +771,121 @@ def _scan_area(area, dpi, channels, bed=(BED_W, BED_H)):
     return (l2, t2, w2, h2), (x0, y0, x0 + px(w), y0 + px(h))
 
 
+EXTRA_DEFAULT = {"depth": 8, "source": "", "filter": "", "brightness": 0,
+                 "contrast": 0, "gamma": 1.0, "native_bw": False,
+                 "threshold": 50}
+GAMMA_TABLE = {"plustek": 4096, "genesys": 256}    # entries, per driver
+
+# What the simulated scanner offers: everything, in scanimage's own words.
+DEMO_FILM = (36.0, 220.0)
+DEMO_OPTIONS = parse_options("""
+    --mode Color|Gray|Lineart [Color]
+    --source Flatbed|Transparency Adapter [Flatbed]
+    --depth 8|16bit [8]
+    --resolution 4800|2400|1200|600|300|150|75dpi [75]
+    --custom-gamma[=(yes|no)] [no] [advanced]
+    --gamma-table 0..65535,... [inactive]
+    --red-gamma-table 0..65535,... [inactive]
+    --green-gamma-table 0..65535,... [inactive]
+    --blue-gamma-table 0..65535,... [inactive]
+    --brightness -100..100 (in steps of 1) [0]
+    --contrast -100..100 (in steps of 1) [0]
+    --color-filter Red|Green|Blue|None [None]
+    --threshold 0..100% [inactive]
+""")
+
+
+def can(model, what) -> bool:
+    """Does this scanner's driver offer `what`: "depth" (more than 8 bits),
+    "source" (film as well as the glass), "filter" (its own drop-out
+    colour), "brightness", "contrast", "gamma", "native_bw" (black & white
+    by the scanner), "threshold" (with an adjustable level), "high_dpi"."""
+    o = model.options or {}
+    if what == "depth":
+        return any(v.isdigit() and int(v) > 8
+                   for v in o.get("depth", {}).get("values", ()))
+    if what == "source":
+        return len(o.get("source", {}).get("values", ())) > 1
+    if what == "filter":
+        return "Red" in o.get("color-filter", {}).get("values", ())
+    if what in ("brightness", "contrast", "threshold"):
+        return o.get(what, {}).get("kind") == "range"
+    if what == "gamma":
+        return "custom-gamma" in o and "gamma-table" in o and (
+            model.backend in GAMMA_TABLE or o is DEMO_OPTIONS)
+    if what == "native_bw":
+        return "Lineart" in o.get("mode", {}).get("values", ())
+    if what == "high_dpi":
+        return any(d > NORMAL_DPI for d in model.all_dpis)
+    return False
+
+
+def driver_args(model, sane_mode, extra):
+    """Turn the extra scan settings (see EXTRA_DEFAULT) into scanimage
+    options, as far as this scanner's driver offers them:
+    (options before the mode, options after it, what was left out).
+    The order matters: scanimage sets them one by one, and what a driver
+    offers changes with the source and the mode."""
+    opts = model.options or {}
+    first, rest, skipped = [], [], []
+
+    def ranged(name, value):
+        o = opts[name]
+        return str(int(max(o.get("lo", -100), min(o.get("hi", 100), value))))
+
+    if extra.get("source") and extra["source"] != (sources(model) or [""])[0]:
+        if extra["source"] in sources(model):
+            first += ["--source", extra["source"]]
+        else:
+            skipped.append("source")
+    if extra.get("depth", 8) > 8 and sane_mode != "Lineart":
+        deep = [int(v) for v in opts.get("depth", {}).get("values", ())
+                if v.isdigit() and int(v) > 8]
+        if deep:
+            rest += ["--depth", str(max(deep))]
+        else:
+            skipped.append("depth")
+    for name in ("brightness", "contrast"):
+        if extra.get(name):
+            if can(model, name):
+                rest += ["--" + name, ranged(name, extra[name])]
+            else:
+                skipped.append(name)
+    gamma = float(extra.get("gamma") or 1.0)
+    if abs(gamma - 1.0) > 0.01:
+        # in colour the drivers take three tables, in gray the fourth; the
+        # ones not in use are switched off and must not be set
+        tables = [n for n in (["red-gamma-table", "green-gamma-table",
+                               "blue-gamma-table"] if sane_mode == "Color"
+                              else ["gamma-table"]) if n in opts]
+        if can(model, "gamma") and tables and sane_mode != "Lineart":
+            size = GAMMA_TABLE[model.backend]
+            rest.append("--custom-gamma=yes")
+            for name in tables:        # 33 points; scanimage fills between
+                top = opts[name].get("hi", 255)
+                rest += ["--" + name, "-".join(
+                    f"[{round(i * (size - 1) / 32)}]"
+                    f"{round(top * (i / 32) ** (1 / gamma))}"
+                    for i in range(33))]
+        else:
+            skipped.append("gamma")
+    if sane_mode == "Lineart" and can(model, "threshold"):
+        rest += ["--threshold", ranged("threshold", extra.get("threshold", 50))]
+    if extra.get("filter") and sane_mode != "Color":
+        rest += ["--color-filter", extra["filter"]]    # checked by scan()
+    return first, rest, skipped
+
+
 def scan(mode="Color", dpi=300, area=None, progress=None,
-         model=None, cancel=None, live=None, wait_home=False) -> Image.Image:
+         model=None, cancel=None, live=None, wait_home=False,
+         extra=None) -> Image.Image:
     """Scan `area` = (left, top, width, height) in mm; returns a PIL image.
+
+    `extra` holds the settings beyond mode, resolution and area (see
+    EXTRA_DEFAULT). What the driver does not offer is left out, except the
+    drop-out colour, which the app then does itself from a colour scan.
+    A 16-bit scan returns its 8-bit picture with the full data as a numpy
+    array (height, width, channels; uint16) in its `deep` attribute.
 
     `model` is the Scanner to use; None takes the one that is plugged in.
     `cancel` is a threading.Event; setting it stops the scan, which then
@@ -635,8 +906,9 @@ def scan(mode="Color", dpi=300, area=None, progress=None,
             raise ScanError(NO_DRIVER.format(name=model.name))
     except OSError:
         pass
-    if not model.known:
-        read_caps(model)
+    extra = dict(EXTRA_DEFAULT, **(extra or {}))
+    if not model.known or (model.options is None and extra != EXTRA_DEFAULT):
+        read_caps(model)       # also: which of the extras the driver has
     if dpi not in model.dpis:
         raise ScanError(f"The {model.name} scans at "
                         f"{', '.join(str(d) for d in model.dpis)} dpi, "
@@ -647,18 +919,43 @@ def scan(mode="Color", dpi=300, area=None, progress=None,
     sane_mode = MODES.get(mode, mode)
     bw = sane_mode == "Lineart"
     if bw:
+        extra["depth"] = 8     # two levels come out either way
+    # black & white by the scanner itself, or cut from a gray scan here
+    native_bw = bw and extra["native_bw"] and can(model, "native_bw")
+    channel = None             # drop-out colour done here: keep this channel
+    if extra["filter"] and sane_mode != "Color":
+        if not can(model, "filter"):
+            channel = "RGB".index(extra["filter"][0].upper())
+            extra["filter"], sane_mode, native_bw = "", "Color", False
+    else:
+        extra["filter"] = ""
+    if sane_mode == "Lineart" and not native_bw:
         sane_mode = "Gray"
+    first, rest, skipped = driver_args(model, sane_mode, extra)
+    deep = "--depth" in rest
     (l, t, w, h), crop = _scan_area(area or (0, 0) + model.bed, dpi,
                                     3 if sane_mode == "Color" else 1,
                                     model.bed)
+    size = (w / 25.4 * dpi) * (h / 25.4 * dpi) * (
+        3 if sane_mode == "Color" else 1) * (2 if deep else 1)
+    if size > MAX_SCAN_BYTES:
+        raise ScanError(
+            f"That scan would be {size / 1e6:.0f} MB of picture, more than "
+            f"this app handles ({MAX_SCAN_BYTES / 1e6:.0f} MB). Choose a "
+            "smaller area or a lower resolution"
+            + (", or 8-bit depth." if deep else "."))
     _wait_home(cancel)
     fd, tmp = tempfile.mkstemp(prefix="canoscan-", suffix=".pnm")
     os.close(fd)
     # "-d plustek" = the first scanner that driver finds. The full device
     # name would go stale: its USB address changes when the scanner re-attaches.
-    cmd = [str(SCANIMAGE), "-d", model.backend, "--format=pnm", "-p",
-           "--mode", sane_mode, "--resolution", str(dpi),
-           "-l", f"{l:.1f}", "-t", f"{t:.1f}", "-x", f"{w:.1f}", "-y", f"{h:.1f}"]
+    cmd = [str(SCANIMAGE), "-d", model.backend, "--format=pnm", "-p"] + first \
+        + ["--mode", sane_mode] + rest + [
+            "--resolution", str(dpi), "-l", f"{l:.1f}", "-t", f"{t:.1f}",
+            "-x", f"{w:.1f}", "-y", f"{h:.1f}"]
+    if skipped:
+        _log(f"not offered by the {model.name}'s driver, left out: "
+             + ", ".join(skipped))
     env = _env()
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     # Level 1 = errors only. They are the only sign of a scan that lost the
@@ -675,7 +972,7 @@ def scan(mode="Color", dpi=300, area=None, progress=None,
     _log(f"scan start ({model.name}): " + " ".join(cmd[1:]))
     channels = 3 if sane_mode == "Color" else 1
     spool = None              # size of the picture in the driver's spool file
-    if model.backend in SPOOLING:
+    if model.backend in SPOOLING and sane_mode != "Lineart" and not deep:
         size = _spool_size(model.backend, l, t, w, h, dpi)
         spool = size and size + (channels,)
         for old in SPOOL_DIR.glob("scan.*"):   # left by a scan that crashed
@@ -830,17 +1127,36 @@ def scan(mode="Color", dpi=300, area=None, progress=None,
                        lead[0] if lead else took)
         # Open it ourselves: given a file name, Pillow memory-maps gray
         # pictures, and the temp file could then never be deleted.
-        with open(tmp, "rb") as f:
-            img = Image.open(f)
-            img.load()                  # reads everything into memory
-        if spool and img.size != spool[:2]:
-            _log(f"note: expected {spool[0]}x{spool[1]} px from the spool "
-                 f"file, the scan is {img.width}x{img.height}")
-        if crop:
-            img = img.crop(crop)
-        if bw:
+        data = None
+        if deep:                        # 16 bits: Pillow would cut them to 8
+            data = _read_deep(tmp)
+            if crop:
+                data = data[crop[1]:crop[3], crop[0]:crop[2]]
+            if channel is not None:
+                data = data[:, :, channel:channel + 1]
+            small = (data >> 8).astype("uint8")
+            img = Image.fromarray(small[:, :, 0] if small.shape[2] == 1
+                                  else small)
+        else:
+            with open(tmp, "rb") as f:
+                img = Image.open(f)
+                img.load()              # reads everything into memory
+            if spool and img.size != spool[:2]:
+                _log(f"note: expected {spool[0]}x{spool[1]} px from the "
+                     f"spool file, the scan is {img.width}x{img.height}")
+            if crop:
+                img = img.crop(crop)
+            if channel is not None and img.mode == "RGB":
+                img = img.getchannel(channel)
+        if bw and img.mode != "1":
+            # the scanner was to decide but could not (no such mode, or the
+            # drop-out colour needed a colour scan): cut at its level here
+            cut = round(extra["threshold"] * 2.55) if extra["native_bw"] \
+                else BW_THRESHOLD
             img = img.convert("L").point(
-                lambda v: 255 if v >= BW_THRESHOLD else 0, "1")
+                lambda v: 255 if v >= cut else 0, "1")
+        elif data is not None:
+            img.deep = data
         _log(f"scan ok in {took:.0f}s (first data after "
              f"{lead[0] if lead else took:.0f}s): "
              f"{img.width}x{img.height} {img.mode}"
@@ -864,8 +1180,12 @@ def scan(mode="Color", dpi=300, area=None, progress=None,
 
 
 def demo_scan(mode="Color", dpi=300, area=None, progress=None,
-              model=None, cancel=None, live=None) -> Image.Image:
-    """Simulated scanner: a photo lying on the glass. For trying the GUI."""
+              model=None, cancel=None, live=None, extra=None) -> Image.Image:
+    """Simulated scanner: a photo lying on the glass. For trying the GUI.
+    It offers every extra setting (DEMO_OPTIONS) and imitates the ones
+    that change the picture: depth, drop-out colour, black & white by the
+    scanner with its level, brightness, contrast and gamma."""
+    extra = dict(EXTRA_DEFAULT, **(extra or {}))
     l, t, w, h = area or (0, 0, BED_W, BED_H)
     dpi = min(dpi, 300)
     s = dpi / 25.4
@@ -906,17 +1226,164 @@ def demo_scan(mode="Color", dpi=300, area=None, progress=None,
             view.feed(raw[(i - 1) * step:i * step])
         if progress:
             progress(i * 10.0)
-    if mode == "Gray":
-        return img.convert("L")
-    if mode in ("Lineart", "Black & white"):
-        return img.convert("L").point(lambda v: 255 if v > 128 else 0, "1")
+    if extra["source"].startswith("Transparency"):    # a slide: darker
+        img = ImageEnhance.Brightness(img).enhance(0.8)
+    if extra["brightness"] or extra["contrast"] or extra["gamma"] != 1.0:
+        g, b, c = extra["gamma"], extra["brightness"], extra["contrast"]
+        img = img.point([max(0, min(255, round(
+            (255 * (v / 255) ** (1 / g) - 128) * (1 + c / 100) + 128
+            + b * 1.27))) for v in range(256)] * 3)
+    lineart = mode in ("Lineart", "Black & white")
+    if mode == "Gray" or lineart:
+        img = img.getchannel("RGB".index(extra["filter"][0].upper())) \
+            if extra["filter"] else img.convert("L")
+    if lineart:
+        cut = round(extra["threshold"] * 2.55) if extra["native_bw"] \
+            else BW_THRESHOLD
+        return img.point(lambda v: 255 if v >= cut else 0, "1")
+    if extra["depth"] > 8:
+        try:
+            import numpy as np
+            a = np.asarray(img, np.uint16)
+            img.deep = (a * 257).reshape(img.height, img.width, -1)
+        except ImportError:
+            pass
     return img
+
+
+_icc = {"bytes": None, "name": "", "convert": False}
+
+
+def _srgb_profile():
+    from PIL import ImageCms
+    return ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+
+
+def set_icc(choice="", convert=False):
+    """Choose the colour profile that colour pictures are saved with: ""
+    for none, "srgb", or the path of an .icc / .icm file (say, one made
+    for this scanner from a calibration target). With `convert` the
+    colours are translated from that file's profile to sRGB, and the files
+    carry sRGB. Returns what went wrong, or "" when it worked.
+    PNG, JPEG and TIFF files carry the profile; PDFs do not."""
+    _icc.update(bytes=None, name="", convert=False)
+    if not choice:
+        return ""
+    try:
+        if choice == "srgb":
+            data = _srgb_profile()
+        else:
+            data = Path(choice).read_bytes()
+            if len(data) < 132 or data[36:40] != b"acsp":
+                return "That file is not a colour profile."
+            if data[16:20] != b"RGB ":
+                return "That profile is not for RGB pictures."
+    except (OSError, ImportError) as e:
+        return f"The colour profile could not be read: {e}"
+    _icc.update(bytes=data, name=choice,
+                convert=bool(convert) and choice != "srgb")
+    return ""
+
+
+def managed(im):
+    """A picture as it goes into a file: (picture, profile to embed or
+    None). Only colour pictures get one."""
+    if not _icc["bytes"] or im.mode != "RGB":
+        return im, None
+    if _icc["convert"]:
+        try:
+            import io
+            from PIL import ImageCms
+            return ImageCms.profileToProfile(
+                im, ImageCms.ImageCmsProfile(io.BytesIO(_icc["bytes"])),
+                ImageCms.createProfile("sRGB"),
+                outputMode="RGB"), _srgb_profile()
+        except Exception as e:     # a profile that cannot be used this way
+            _log(f"colours not translated to sRGB: {e!r}")
+    return im, _icc["bytes"]
+
+
+def save_deep(data, dpi, path):
+    """Write 16-bit scan data (numpy, height x width x channels) as it came
+    from the scanner: a 48-bit colour or 16-bit gray TIFF, or PNG if the
+    name ends in .png. Colour files carry the profile from set_icc() -
+    as it is; the data is never translated."""
+    import struct
+    import zlib
+    import numpy as np
+    path = Path(path)
+    h, w, ch = data.shape
+    icc = _icc["bytes"] if ch == 3 else None
+    if path.suffix.lower() == ".png":
+        rows = np.zeros((h, 1 + w * ch * 2), np.uint8)     # filter byte 0
+        rows[:, 1:] = np.ascontiguousarray(data, ">u2").reshape(
+            h, -1).view(np.uint8)
+
+        def chunk(kind, body):
+            return (struct.pack(">I", len(body)) + kind + body
+                    + struct.pack(">I", zlib.crc32(kind + body)))
+
+        per_m = round(dpi / 0.0254)
+        with open(path, "wb") as f:
+            f.write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(
+                ">IIBBBBB", w, h, 16, 2 if ch == 3 else 0, 0, 0, 0)))
+            if icc:
+                f.write(chunk(b"iCCP", b"ICC profile\0\0"
+                              + zlib.compress(icc)))
+            f.write(chunk(b"pHYs", struct.pack(">IIB", per_m, per_m, 1)))
+            f.write(chunk(b"IDAT", zlib.compress(rows.tobytes(), 6)))
+            f.write(chunk(b"IEND", b""))
+        return path
+    path = path.with_suffix(".tif") if path.suffix.lower() not in (
+        ".tif", ".tiff") else path
+    body = zlib.compress(np.ascontiguousarray(data, "<u2").tobytes(), 6)
+    more, tags = [b""], []
+    start = 8 + len(body)
+
+    def blob(raw):                 # what does not fit into a tag itself
+        where = start + len(more[0])
+        more[0] += raw + b"\0" * (len(raw) % 2)
+        return where
+
+    def tag(code, kind, count, value):
+        tags.append(struct.pack("<HHII", code, kind, count, value))
+
+    tag(256, 4, 1, w)
+    tag(257, 4, 1, h)
+    if ch == 1:
+        tag(258, 3, 1, 16)
+    else:
+        tag(258, 3, ch, blob(struct.pack("<%dH" % ch, *[16] * ch)))
+    tag(259, 3, 1, 8)              # compressed without loss (deflate)
+    tag(262, 3, 1, 2 if ch == 3 else 1)
+    tag(273, 4, 1, 8)
+    tag(277, 3, 1, ch)
+    tag(278, 4, 1, h)
+    tag(279, 4, 1, len(body))
+    res = blob(struct.pack("<II", int(dpi), 1))
+    tag(282, 5, 1, res)
+    tag(283, 5, 1, res)
+    tag(284, 3, 1, 1)
+    tag(296, 3, 1, 2)              # per inch
+    if icc:
+        tag(34675, 7, len(icc), blob(icc))
+    with open(path, "wb") as f:
+        f.write(struct.pack("<2sHI", b"II", 42, start + len(more[0]))
+                + body + more[0])
+        f.write(struct.pack("<H", len(tags)) + b"".join(tags)
+                + struct.pack("<I", 0))
+    return path
 
 
 def save_pages(pages, path):
     """pages: list of (image, dpi). PDF and TIFF hold every page in one file;
-    PNG and JPEG get one file per page (name_1, name_2, ...)."""
+    PNG and JPEG get one file per page (name_1, name_2, ...). Colour pages
+    get the profile chosen with set_icc()."""
     path = Path(path)
+
+    def tagged(im):                # the picture and its save options
+        im, profile = managed(im)
+        return im, ({"icc_profile": profile} if profile else {})
     ext = path.suffix.lower()
     if ext == ".pdf":
         # One page at a time, so each keeps its own dpi and compression:
@@ -925,6 +1392,7 @@ def save_pages(pages, path):
         for n, (im, d) in enumerate(pages):
             if im.mode not in ("1", "L", "RGB"):
                 im = im.convert("RGB")
+            im = managed(im)[0]
             opts = {} if im.mode == "1" else {"quality": 90}
             im.save(path, "PDF", resolution=float(d), append=n > 0, **opts)
         return [path]
@@ -934,8 +1402,12 @@ def save_pages(pages, path):
         ims = [im.copy() for im, _ in pages]
         d = pages[0][1]
         comp = "group4" if all(im.mode == "1" for im in ims) else "tiff_lzw"
+        opts = {}                  # one profile for the file: colour only
+        if all(im.mode == "RGB" for im in ims):
+            done = [tagged(im) for im in ims]
+            ims, opts = [im for im, _ in done], done[0][1]
         ims[0].save(path, "TIFF", save_all=True, append_images=ims[1:],
-                    dpi=(d, d), compression=comp)
+                    dpi=(d, d), compression=comp, **opts)
         return [path]
     if ext not in (".png", ".jpg", ".jpeg"):
         path, ext = path.with_suffix(".png"), ".png"
@@ -944,11 +1416,13 @@ def save_pages(pages, path):
         out = path if len(pages) == 1 else path.with_name(
             f"{path.stem}_{i}{path.suffix}")
         if ext == ".png":
-            im.save(out, "PNG", dpi=(d, d))
+            im, opts = tagged(im)
+            im.save(out, "PNG", dpi=(d, d), **opts)
         else:
             if im.mode not in ("L", "RGB"):
                 im = im.convert("L" if im.mode == "1" else "RGB")
-            im.save(out, "JPEG", quality=92, dpi=(d, d))
+            im, opts = tagged(im)
+            im.save(out, "JPEG", quality=92, dpi=(d, d), **opts)
         written.append(out)
     return written
 
@@ -1337,6 +1811,36 @@ def main():
                     metavar="0-100",
                     help="remove dust specks and scratches (strength, "
                          "50 if not given)")
+    ap.add_argument("--depth", type=int, default=8, choices=[8, 16],
+                    help="16: keep the scanner's full depth; each page is "
+                         "then saved as it came, as a 16-bit TIFF (or PNG, "
+                         "if --out ends in .png)")
+    ap.add_argument("--source", default="",
+                    help="what to scan from, as the driver names it, e.g. "
+                         "\"Transparency Adapter\" for film")
+    ap.add_argument("--filter", default="", choices=["", "red", "green",
+                                                    "blue"],
+                    help="drop-out colour for gray and lineart scans: ink "
+                         "of this colour disappears")
+    ap.add_argument("--brightness", type=int, default=0, metavar="-100..100",
+                    help="brightness, done by the scanner's driver")
+    ap.add_argument("--contrast", type=int, default=0, metavar="-100..100",
+                    help="contrast, done by the scanner's driver")
+    ap.add_argument("--gamma", type=float, default=1.0,
+                    help="gamma, done by the scanner's driver (over 1 "
+                         "brightens the midtones)")
+    ap.add_argument("--bw-threshold", type=int, default=None, metavar="0..100",
+                    help="lineart: let the scanner itself decide black or "
+                         "white, at this level in percent")
+    ap.add_argument("--icc", default="",
+                    help="colour profile to put into the files: srgb, or an "
+                         ".icc file")
+    ap.add_argument("--icc-convert", action="store_true",
+                    help="with --icc FILE: translate the colours from that "
+                         "profile to sRGB")
+    ap.add_argument("--high-dpi", action="store_true",
+                    help="allow 2400 and 4800 dpi where the scanner has "
+                         "them (small areas only)")
     ap.add_argument("--list", action="store_true", help="list scanners")
     ap.add_argument("--about", action="store_true",
                     help="show what this copy of the app is made of and "
@@ -1376,6 +1880,15 @@ def main():
         area = (0, 0) + PAPER[a.paper]
     mode = {"color": "Color", "gray": "Gray", "lineart": "Lineart"}[a.mode]
     backend = demo_scan if a.demo else scan
+    allow_high_dpi(a.high_dpi)
+    problem = set_icc(a.icc, a.icc_convert)
+    if problem:
+        ap.error(problem)
+    extra = {"depth": a.depth, "source": a.source,
+             "filter": a.filter.capitalize(), "brightness": a.brightness,
+             "contrast": a.contrast, "gamma": a.gamma,
+             "native_bw": a.bw_threshold is not None,
+             "threshold": 50 if a.bw_threshold is None else a.bw_threshold}
     if (a.split or a.autocrop or a.straighten or a.stitch) \
             and mode == "Lineart":
         ap.error("--split, --autocrop, --straighten and --stitch need "
@@ -1384,13 +1897,41 @@ def main():
         ap.error("--stitch needs --pages 2 or more: one scan per part")
     model = DEFAULT_MODEL if a.demo and a.scanner == "auto" \
         else pick_scanner(a.scanner)
+    if a.demo:
+        model.options = DEMO_OPTIONS
+    if a.depth == 16 and (a.split or a.autocrop or a.straighten or a.stitch
+                          or a.negative or a.dust is not None
+                          or a.fix_colour):
+        ap.error("--depth 16 saves the scan as it came; it does not go "
+                 "with the options that change the picture")
+    if a.source:
+        if not a.demo and model.options is None:
+            read_caps(model)
+        if a.source not in sources(model):
+            ap.error(f"the {model.name} scans from: "
+                     + (", ".join(sources(model)) or "its glass only"))
+        if not use_source(model, a.source, a.demo):
+            raise ScanError(f"The driver did not say which area "
+                            f"'{a.source}' covers.")
+        if not a.area:                 # the whole film window, not a paper
+            area = (0, 0) + model.bed
     pages = []
     for n in range(1, a.pages + 1):
         if n > 1:
             input(f"Place page {n} on the scanner and press Enter...")
         img = backend(mode, a.dpi, area, lambda v: print(
-            f"\rpage {n}: {v:5.1f}%", end="", flush=True), model=model)
+            f"\rpage {n}: {v:5.1f}%", end="", flush=True), model=model,
+            extra=extra)
         print()
+        if a.depth == 16:              # the full data, as it came
+            if getattr(img, "deep", None) is None:
+                sys.exit(f"error: the {model.name}'s driver has no 16-bit "
+                         "depth")
+            out = Path(a.out)
+            if a.pages > 1:
+                out = out.with_name(f"{out.stem}_{n}{out.suffix}")
+            print("saved", save_deep(img.deep, a.dpi, out))
+            continue
         if a.split:
             items = split_items(img, a.straighten)
         else:
@@ -1422,6 +1963,8 @@ def main():
                 p = repair.colour(p, restore=True)
             fixed.append((p, d))
         pages = fixed
+    if a.depth == 16:
+        return
     for f in save_pages(pages, a.out):
         print("saved", f)
 

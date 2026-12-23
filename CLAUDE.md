@@ -39,7 +39,7 @@ There is no kernel driver. The stack is:
 | `winusb_setup.py` | Installs Windows' WinUSB driver on the connected scanners (the window's **Install driver** button) |
 | `sane/bin/` | `scanimage.exe`, `cygwin1.dll`, the C++ runtime DLLs the `genesys` backend needs, and Cygwin's `kill.exe` (the Stop button) |
 | `sane/etc/sane.d/` | SANE config (`dll.conf` and one `.conf` per backend) |
-| `sane/home/` | `HOME` for `scanimage` (plustek's files), the window's `settings.json`, `caps.json` (what untried scanners' drivers reported) and `timings.json` (how long scans took, for the time-left display) |
+| `sane/home/` | `HOME` for `scanimage` (plustek's files), the window's `settings.json`, `caps.json` (what each scanner's driver reported: glass, resolutions, options) and `timings.json` (how long scans took, for the time-left display) |
 | `sane/tmp/` | `/tmp` for `scanimage`: the `canon_lide70` backend spools each scan there |
 | `Log/` | `canoscan.log` (one line per scan), driver traces, driver dumps |
 | `Log/usb-investigation/` | Traces kept from the USB dropout hunt (see below) |
@@ -132,6 +132,13 @@ python canoscan.py --out page.pdf --autocrop               # crop to what lies o
 python canoscan.py --out poster.png --pages 4 --stitch     # a large original scanned in 4 overlapping parts
 python canoscan.py --out neg.png --negative                # inverted colours
 python canoscan.py --out old.png --fix-colour --dust        # restore a faded photo, remove dust and scratches
+python canoscan.py --out deep.tif --depth 16               # the scanner's full depth, saved as it came (48-bit TIFF or PNG)
+python canoscan.py --out form.png --mode gray --filter red # drop-out colour: red ink disappears
+python canoscan.py --out t.png --mode lineart --bw-threshold 60   # black & white decided by the scanner, at 60 %
+python canoscan.py --out p.png --gamma 1.8 --brightness 10 --contrast 5   # tone done by the driver
+python canoscan.py --out film.png --source "Transparency Adapter"         # film unit (LiDE 700F)
+python canoscan.py --out s.png --dpi 2400 --high-dpi --area 0,0,40,40      # above 1200 dpi, small areas
+python canoscan.py --out c.jpg --icc srgb                  # colour profile in the file (or --icc my.icc [--icc-convert])
 python canoscan.py --debug ...     # also write a full driver trace per scan to Log/
 python winusb_setup.py --check     # which driver the scanner has now, and what would be installed
 python winusb_setup.py --install   # install WinUSB for the scanner (asks for administrator rights)
@@ -156,10 +163,67 @@ Tkinter ships with Python.
 - **Finding scanners asks Windows, not SANE** (`find_scanners()`, through
   `winusb_setup.scanners()`): it is instant and also sees a scanner that has
   no WinUSB driver yet, which SANE cannot.
-- **For models nobody tried here, glass size and resolutions come from the
-  driver** (`read_caps()` parses `scanimage -A`) and are remembered in
-  `sane/home/caps.json`. Resolutions above 1200 dpi are not offered: a full
-  page at 2400 dpi is 1.7 GB in memory.
+- **Glass size, resolutions and the driver's options come from the driver**
+  (`read_caps()` parses `scanimage -A`; `parse_options()` reads the option
+  list) and are remembered in `sane/home/caps.json`. Every scanner is asked
+  once, the tested ones too: their built-in glass and dpi values are the
+  same, but the option list is only known from the driver.
+- **Scanner options are capability-driven** (`can(model, what)`,
+  `driver_args()`, the Options... dialog `scanner_options()`): a setting the
+  driver does not list is greyed out in the dialog and left out of the
+  command (the log says so). What each driver has, from its source and, for
+  the LiDE 70, from the scanner itself:
+
+  | | LiDE 70 (`canon_lide70`) | LiDE 20 etc. (`plustek`) | LiDE 35 to 700F (`genesys`) |
+  |---|---|---|---|
+  | Depth above 8 bits | no | 14 bits | 16 bits |
+  | Drop-out colour | by the app | by the app | by the driver (`--color-filter`) |
+  | Brightness, contrast | no | yes | yes |
+  | Gamma table | no | 4096 entries, 0..255 | 256 entries, 0..65535 |
+  | Black & white by the scanner | yes, with `--threshold` | yes, no level | no (the driver has no Lineart) |
+  | Film source | no | no | LiDE 700F |
+  | Above 1200 dpi | no | no | models that list 2400 / 4800 |
+
+  Only the LiDE 70 column was tried on hardware (black & white with its
+  level, and the drop-out colour). The other two were tried against a
+  stand-in for `scanimage` that enforces the same rules (order, switched-off
+  options, table sizes), not on a scanner.
+- **The order of scanimage's options matters.** It sets them one by one, and
+  what a driver offers changes as it goes: `--source` comes before `--mode`,
+  `--depth` and `--color-filter` after it, `--custom-gamma=yes` before the
+  tables. In colour the drivers take the red, green and blue tables and
+  switch the gray one off; setting a switched-off option ends scanimage
+  with an error, so `driver_args()` passes only the tables in use.
+- **A drop-out colour the driver lacks is made by the app**: `scan()` scans
+  in colour and keeps that one channel. That is the same light the driver
+  would have used, at three times the data.
+- **16-bit scans keep two pictures.** `scan()` returns the 8-bit picture
+  (the top half of each value) with the full data as a numpy array in its
+  `deep` attribute; the window keeps it as `Page.deep` (not when a scan is
+  split into items), the scan as it came,
+  like `Page.original`. Every tool works on the 8-bit picture. `save_deep()`
+  writes the array as TIFF or PNG by hand, because Pillow cannot write
+  48-bit colour. The CLI's `--depth 16` saves just that file.
+- **Black & white has two ways.** The default scans gray and cuts it in the
+  app (the Threshold slider on the Adjust tab still works afterwards). With
+  "Let the scanner decide" the driver's Lineart mode is used and the page
+  arrives as two levels; the LiDE 70's `--threshold` is the level in
+  percent, and a higher level makes more of the page black. The spool-file
+  progress of the LiDE 70 is not used for that mode (one bit per pixel), so
+  the live picture arrives in one piece at the end.
+- **Resolutions above 1200 dpi are off until switched on** (Options...,
+  `allow_high_dpi()`, `--high-dpi`), and one scan is limited to 700 MB of
+  picture (`MAX_SCAN_BYTES`): a full page at 2400 dpi would be 1.7 GB.
+  `Scanner.dpis` is the list on offer, `all_dpis` everything the driver has.
+- **A film source has its own, smaller area.** `use_source()` asks the
+  driver for it once (`scanimage --source X -A`), keeps it in `caps.json`
+  and makes it `model.bed`; `model.glass` holds the glass meanwhile. The
+  preview is dropped when the source changes.
+- **Colour profiles** (`set_icc()`, `managed()`): none by default, sRGB, or
+  an .icc file. The profile is embedded in PNG, JPEG and TIFF files (colour
+  pages only; PDFs carry none). With "Translate colours to sRGB" the pixels
+  are converted from the file's profile and sRGB is embedded; 16-bit
+  originals are never converted.
 - **`SANE_CONFIG_DIR` must be a Cygwin path** (`/cygdrive/d/...`). SANE splits
   that variable on `:`, so a `D:\...` path breaks. `cygpath()` in
   `canoscan.py` does the conversion.

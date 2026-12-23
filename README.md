@@ -36,6 +36,13 @@ and N1220U) use the same drivers and are in the scanner list, untried.
   pages
 - Read text (Windows' own OCR), print, e-mail, copy to the clipboard, open
   in another program
+- Scanner options (the Options... button on the Scan tab), as far as the
+  scanner's driver has them: 16-bit depth (48-bit colour) with the
+  original saved as a 16-bit TIFF or PNG, a drop-out colour for gray and
+  black & white scans, brightness / contrast / gamma done by the driver,
+  black & white decided by the scanner itself, the film unit of models
+  that have one, 2400 and 4800 dpi for small areas, and a colour profile
+  (sRGB or your own .icc file) in the saved files
 - A Find button that picks the connected scanner, and an Install driver
   button that puts WinUSB on it
 

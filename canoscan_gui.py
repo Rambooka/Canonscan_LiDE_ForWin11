@@ -120,6 +120,7 @@ class Page:
         self.base = {}             # max_side -> downscaled copy of img
         self.undo = []             # what Undo puts back, oldest first
         self.original = img        # the scan as it came, for Compare
+        self.deep = getattr(img, "deep", None)   # the same in 16 bits
         self.version = 0           # goes up with every change
         self._view = None          # ((max_side, version), picture shown)
         self._first = None         # (max_side, the original, downscaled)
@@ -196,6 +197,14 @@ class ScannerApp:
         self.backend = cs.demo_scan if demo else cs.scan
         self.cfg = self._load_settings()
         self.model = cs.MODELS.get(self.cfg.get("scanner"), cs.DEFAULT_MODEL)
+        if demo:                       # the simulated scanner offers it all
+            for m in cs.MODELS.values():
+                m.options = cs.DEMO_OPTIONS
+                m.all_dpis = sorted(set(m.all_dpis) | {2400, 4800})
+        cs.allow_high_dpi(self.cfg.get("high_dpi", False))
+        if cs.set_icc(self.cfg.get("icc", ""), self.cfg.get("icc_convert")):
+            self.cfg["icc"] = ""       # that profile file has gone
+        self._apply_source(self.model)
         self.preview = None            # full-bed preview as shown (RGB)
         self.preview_raw = None        # the same as it was scanned (RGB or L)
         self._live_bw = False          # show the live picture black & white
@@ -290,6 +299,8 @@ class ScannerApp:
                       accelerator="Ctrl+Shift+S", command=self.quick_save)
         m.add_command(label="Quick-save folder...",
                       command=self.choose_quick_dir)
+        m.add_command(label="Save 16-bit original...",
+                      command=self.save_deep)
         m.add_checkbutton(label="Make PDFs searchable (reads the text)",
                           variable=self.searchable_v,
                           command=keep("searchable", self.searchable_v))
@@ -331,7 +342,8 @@ class ScannerApp:
                 ("Whiten paper, remove show-through", self.clean_page),
                 ("Remove punch holes", self.punch_page), (None, None),
                 ("Read text", self.read_text),
-                ("Stitch pages into one", self.stitch_pages)):
+                ("Stitch pages into one", self.stitch_pages), (None, None),
+                ("Scanner options...", self.scanner_options)):
             if label:
                 m.add_command(label=label, command=cmd)
             else:
@@ -551,7 +563,15 @@ class ScannerApp:
         head(scan_tab, "Document type", top=6)
         button_row(scan_tab, [(name, lambda n=name: self.apply_preset(n))
                               for name in PRESETS])
-        head(scan_tab, "Settings")
+        row = frame(scan_tab)          # heading, with the driver's options
+        row.pack(fill="x", pady=(12, 5))
+        ttk.Label(row, text="SETTINGS", style="Head.TLabel").pack(side="left")
+        self.extra_v = tk.StringVar()
+        btn = ttk.Button(scan_tab, textvariable=self.extra_v,
+                         style="Small.TButton", command=self.scanner_options)
+        btn.place(in_=row, relx=1.0, rely=0.5, anchor="e")
+        self._lockable.append(btn)
+        self._show_extra()
         grid = frame(scan_tab)
         grid.pack(fill="x")
         grid.columnconfigure(1, weight=1)
@@ -1526,7 +1546,9 @@ class ScannerApp:
         if model is not self.model:
             self.preview = None            # that was another scanner's glass
             self.preview_raw = None
+            self._apply_source(model)
         self.model = model
+        self._show_extra()
         self.scanner_v.set(model.name)
         self.dpi_cb.configure(values=[str(d) for d in model.dpis])
         if int(self.dpi_v.get()) not in model.dpis:
@@ -1538,13 +1560,18 @@ class ScannerApp:
         self.set_selection(self.sel, custom=False)     # fit it on this glass
         self._redraw()
 
-    def _learn(self, model):
-        """Ask the driver what an untried scanner can do (glass, dpi)."""
-        if model.known or self.demo or not cs.driver_installed():
+    def _learn(self, model, then=None):
+        """Ask the driver what a scanner can do (glass, dpi, options), once:
+        the answer is kept. then() runs afterwards."""
+        if (model.known and model.options is not None and not then) \
+                or self.demo or not cs.driver_installed():
             return
 
         def done(ok):
+            self._apply_source(model)
             self.set_model(model)
+            if then:
+                then()
             self.status.set(
                 f"{model.name}: {_fmt(model.bed[0])} x {_fmt(model.bed[1])} "
                 f"mm glass, up to {model.dpis[-1]} dpi." if ok else
@@ -1782,7 +1809,11 @@ class ScannerApp:
         if kind != "Color" and img.mode != "L":
             img = img.convert("L")
         if kind == "Lineart":
-            img = img.point(lambda v: 255 if v >= cs.BW_THRESHOLD else 0)
+            cut = cs.BW_THRESHOLD
+            extra = self._extra()
+            if extra["native_bw"] and cs.can(self.model, "threshold"):
+                cut = round(extra["threshold"] * 2.55)   # the scanner's level
+            img = img.point(lambda v: 255 if v >= cut else 0)
         self.preview = img.convert("RGB")
 
     def _on_mode(self, *_):
@@ -1807,11 +1838,14 @@ class ScannerApp:
         # black & white is cut from a gray scan, as a real scan is
         mode = "Color" if kind == "Color" else "Gray"
         self._live_bw = kind == "Lineart"
+        # as the scan will be, but quick: 8 bits, and black & white cut here
+        extra = dict(self._extra(model), depth=8, native_bw=False)
 
         def job(progress):
             return self.backend(
                 mode, 75, area, progress, model=model, cancel=self._cancel,
-                live=lambda pic, part: self._on_live(area, pic, part))
+                live=lambda pic, part: self._on_live(area, pic, part),
+                extra=extra)
 
         def done(img):
             self.preview_raw = img if img.mode in ("RGB", "L") else \
@@ -1838,12 +1872,23 @@ class ScannerApp:
         self._live_bw = bw
         model = self.model
         skip = bool(self.cfg.get("skip_blank"))
+        extra = self._extra(model)
+        # ... unless the scanner is to decide black or white itself (it
+        # cannot when the drop-out colour has to come from a colour scan)
+        native = bw and extra["native_bw"] and cs.can(model, "native_bw") \
+            and not (extra["filter"] and not cs.can(model, "filter"))
+        if bw or split:
+            extra["depth"] = 8     # 16-bit data is kept for whole scans only
 
         def job(progress):
             img = self.backend(
-                "Gray" if bw else mode, dpi, area, progress, model=model,
-                cancel=self._cancel,
-                live=lambda pic, part: self._on_live(area, pic, part))
+                "Lineart" if native else "Gray" if bw else mode, dpi, area,
+                progress, model=model, cancel=self._cancel,
+                live=lambda pic, part: self._on_live(area, pic, part),
+                extra=extra)
+            if img.mode == "1":            # pages are kept in gray
+                img = img.convert("L")
+            deep = getattr(img, "deep", None)  # the scan as it came
             if split:
                 items = cs.split_items(img, straighten)
             elif straighten:
@@ -1861,6 +1906,8 @@ class ScannerApp:
                     blank, items = len(items) - len(kept), kept
                 if repair and clean:
                     items = [repair.clean_document(i, 50, dpi) for i in items]
+            if deep is not None and len(items) == 1:
+                items[0].deep = deep       # also after straightening
             return items, blank
 
         def done(result):
@@ -1884,15 +1931,369 @@ class ScannerApp:
             self._redraw()
             self._refresh_strip()
             n = len(new)
+            deep = any(p.deep is not None for p in new)
             self.status.set(f"Added {n} page{'s' if n != 1 else ''} "
-                            f"({len(self.pages)} in total)." + skipped)
+                            f"({len(self.pages)} in total)." + skipped + (
+                                " 16-bit data kept: File > Save 16-bit "
+                                "original." if deep else ""))
             if not self.demo:
                 self._save_settings()
             if after:
                 after(new)
         self.set_view("glass")             # the scan shows there as it comes
-        self._work(f"Scanning at {dpi} dpi...", job, done, timed=True,
+        note = self._extra_note(model)
+        self._work(f"Scanning at {dpi} dpi" + (f" ({note})" if note else "")
+                   + "...", job, done, timed=True,
                    eta=cs.estimate_time(model, mode, dpi, area))
+
+    # ---- scanner (driver) options ----
+    def _extra(self, model=None):
+        """The driver settings kept for a scanner (see cs.EXTRA_DEFAULT)."""
+        model = model or self.model
+        kept = self.cfg.get("driver", {}).get(model.key, {})
+        return dict(cs.EXTRA_DEFAULT, **{k: v for k, v in kept.items()
+                                         if k in cs.EXTRA_DEFAULT})
+
+    def _apply_source(self, model):
+        """Give `model` the area of the scan source kept for it: the glass,
+        or a film window the driver told us about earlier."""
+        source = self._extra(model)["source"]
+        if source and (source not in cs.sources(model)
+                       or (source != cs.sources(model)[0]
+                           and source not in model.areas)):
+            self.cfg["driver"][model.key]["source"] = source = ""
+        cs.use_source(model, source, self.demo)
+
+    def _extra_note(self, model=None):
+        """The driver settings in use, in a few words."""
+        model = model or self.model
+        e, said = self._extra(model), []
+        if e["depth"] > 8 and cs.can(model, "depth"):
+            said.append("16-bit")
+        if e["source"] in cs.sources(model)[1:]:
+            said.append("film" if "ransparen" in e["source"]
+                        else e["source"].lower())
+        if e["filter"]:
+            said.append(f"drops {e['filter'].lower()}")
+        if any((e[k] and cs.can(model, k)) for k in ("brightness", "contrast")) \
+                or (abs(e["gamma"] - 1) > 0.01 and cs.can(model, "gamma")):
+            said.append("driver tone")
+        if e["native_bw"] and cs.can(model, "native_bw"):
+            said.append("scanner's B&W")
+        if cs._icc["bytes"]:
+            said.append("profile")
+        return ", ".join(said)
+
+    def _show_extra(self):
+        """The Options button says how many settings are off standard."""
+        if hasattr(self, "extra_v"):
+            note = self._extra_note()
+            self.extra_v.set(f"Options ({note.count(',') + 1})..." if note
+                             else "Options...")
+
+    def scanner_options(self):
+        """The driver's settings beyond mode, resolution and area, for the
+        chosen scanner; plus the colour profile for the files."""
+        if self.busy:
+            return
+        model = self.model
+        e = self._extra(model)
+        px = self.root.winfo_fpixels("1i") / 96.0
+        wrap = round(430 * px)
+        win = tk.Toplevel(self.root)
+        win.title(f"Scanner options - {model.name}")
+        win.configure(bg=CARD)
+        win.transient(self.root)
+        win.resizable(False, False)
+        box = ttk.Frame(win, style="Side.TFrame", padding=(16, 12))
+        box.pack(fill="both", expand=True)
+
+        def can(what):
+            return cs.can(model, what)
+
+        def on(ok):
+            return "normal" if ok else "disabled"
+
+        def head(text, top=10):
+            ttk.Label(box, text=text.upper(), style="Head.TLabel").pack(
+                anchor="w", pady=(top, 3))
+
+        def note(text):
+            ttk.Label(box, text=text, style="Muted.TLabel", wraplength=wrap,
+                      justify="left").pack(anchor="w")
+
+        def row():
+            r = ttk.Frame(box, style="Side.TFrame")
+            r.pack(fill="x", pady=1)
+            return r
+
+        def slider(label, lo, hi, value, ok, show):
+            r = row()
+            ttk.Label(r, text=label, style="Side.TLabel", width=11).pack(
+                side="left")
+            val = ttk.Label(r, text=show(value), style="Muted.TLabel",
+                            width=6, anchor="e")
+            val.pack(side="right")
+            var = tk.DoubleVar(value=value)
+            ttk.Scale(r, from_=lo, to=hi, variable=var, state=on(ok)).pack(
+                side="left", fill="x", expand=True, padx=4)
+            var.trace_add("write", lambda *_: val.winfo_exists()
+                          and val.configure(text=show(var.get())))
+            return var
+
+        def signed(v):
+            return f"{round(v):+d}" if round(v) else "0"
+
+        missing = "Not offered by this scanner's driver."
+        if model.options is None:
+            note(f"The {model.name} has not been asked yet what its driver "
+                 "offers. Connect it and press Ask the scanner; until then "
+                 "only the settings that need no driver support can be set.")
+        else:
+            note("What this scanner's driver can do beyond mode, resolution "
+                 "and area. Greyed-out settings are not offered by it.")
+
+        head("Colour depth")
+        depth_v = tk.IntVar(value=16 if e["depth"] > 8 and can("depth") else 8)
+        r = row()
+        ttk.Radiobutton(r, text="8-bit", value=8, variable=depth_v,
+                        style="Side.TRadiobutton").pack(side="left")
+        ttk.Radiobutton(r, text="16-bit (48-bit colour)", value=16,
+                        variable=depth_v, style="Side.TRadiobutton",
+                        state=on(can("depth"))).pack(side="left", padx=14)
+        note("16-bit keeps the scanner's full data of each scan beside the "
+             "page (not when a scan is split into items); save it with "
+             "File > Save 16-bit original. The tools in this window work on "
+             "the 8-bit picture." if can("depth") else missing)
+
+        source_v = tk.StringVar(value=e["source"] if e["source"]
+                                in cs.sources(model)
+                                else (cs.sources(model) or ["Flatbed"])[0])
+        if can("source"):
+            head("Scan from")
+            ttk.Combobox(box, textvariable=source_v, state="readonly",
+                         values=cs.sources(model), width=30).pack(anchor="w")
+            note("The transparency unit is for film and slides; its window "
+                 "is smaller than the glass.")
+
+        head("Drop-out colour")
+        filter_v = tk.StringVar(value=e["filter"] or "None")
+        r = row()
+        for name in ("None", "Red", "Green", "Blue"):
+            ttk.Radiobutton(r, text=name, value=name, variable=filter_v,
+                            style="Side.TRadiobutton").pack(side="left",
+                                                            padx=(0, 14))
+        note("For gray and black & white scans: ink of this colour "
+             "disappears, such as red stamps or blue form lines."
+             + ("" if can("filter") else " This driver has no such setting; "
+                "the app takes it from a colour scan instead."))
+
+        head("Tone, by the driver")
+        b_v = slider("Brightness", -100, 100,
+                     e["brightness"] if can("brightness") else 0,
+                     can("brightness"), signed)
+        c_v = slider("Contrast", -100, 100,
+                     e["contrast"] if can("contrast") else 0,
+                     can("contrast"), signed)
+        g_v = slider("Gamma", 0.5, 3.0, e["gamma"] if can("gamma") else 1.0,
+                     can("gamma"), lambda v: f"{v:.1f}")
+        note("Applied to the scanner's own data before it becomes the "
+             "picture; the Adjust tab works on the picture afterwards."
+             if can("brightness") or can("contrast") or can("gamma")
+             else missing)
+
+        head("Black & white")
+        bw_v = tk.BooleanVar(value=e["native_bw"] and can("native_bw"))
+        ttk.Checkbutton(box, text="Let the scanner decide black or white",
+                        variable=bw_v, style="Side.TCheckbutton",
+                        state=on(can("native_bw"))).pack(anchor="w")
+        t_v = slider("Level", 0, 100, e["threshold"], can("threshold"),
+                     lambda v: f"{round(v)}%")
+        note("Off: the app cuts a gray scan itself, and the Threshold slider "
+             "on the Adjust tab still works afterwards."
+             if can("native_bw") else missing)
+
+        head("Resolution")
+        high_v = tk.BooleanVar(value=cs.HIGH_DPI["on"] and can("high_dpi"))
+        ttk.Checkbutton(box, text="Offer 2400 and 4800 dpi", variable=high_v,
+                        style="Side.TCheckbutton",
+                        state=on(can("high_dpi"))).pack(anchor="w")
+        note((f"This scanner goes up to {max(model.all_dpis)} dpi. "
+              if can("high_dpi") else
+              f"This scanner's driver stops at {max(model.all_dpis)} dpi. ")
+             + f"One scan holds at most {cs.MAX_SCAN_BYTES / 1e6:.0f} MB: "
+             "in colour about 160 x 160 mm at 2400 dpi.")
+
+        head("Colour profile in the files")
+        kept = cs._icc["name"]
+        icc_v = tk.StringVar(value="None" if not kept else "sRGB"
+                             if kept == "srgb" else "From a file")
+        file_v = tk.StringVar(value="" if kept in ("", "srgb") else kept)
+        conv_v = tk.BooleanVar(value=cs._icc["convert"])
+        r = row()
+        ttk.Combobox(r, textvariable=icc_v, state="readonly", width=14,
+                     values=("None", "sRGB", "From a file")).pack(side="left")
+
+        def browse():
+            f = filedialog.askopenfilename(
+                parent=win, title="Colour profile",
+                filetypes=[("Colour profiles", "*.icc *.icm"),
+                           ("All files", "*.*")])
+            if f:
+                file_v.set(f)
+                icc_v.set("From a file")
+        ttk.Button(r, text="File...", style="Small.TButton",
+                   command=browse).pack(side="left", padx=8)
+        ttk.Checkbutton(r, text="Translate colours to sRGB", variable=conv_v,
+                        style="Side.TCheckbutton").pack(side="left")
+        ttk.Label(box, textvariable=file_v, style="Muted.TLabel",
+                  wraplength=wrap).pack(anchor="w")
+        note("Tells other programs how to show the colours of PNG, JPEG and "
+             "TIFF files. A file: a profile made for this scanner.")
+
+        def values():
+            return ({"depth": int(depth_v.get()),
+                     "source": source_v.get()
+                     if source_v.get() in cs.sources(model)[1:] else "",
+                     "filter": "" if filter_v.get() == "None"
+                     else filter_v.get(),
+                     "brightness": round(b_v.get()),
+                     "contrast": round(c_v.get()),
+                     "gamma": round(g_v.get(), 1),
+                     "native_bw": bool(bw_v.get()),
+                     "threshold": round(t_v.get())},
+                    bool(high_v.get()),
+                    {"None": "", "sRGB": "srgb"}.get(icc_v.get(),
+                                                     file_v.get()),
+                    bool(conv_v.get()))
+
+        def ok():
+            extra, high, icc, convert = values()
+            if icc_v.get() == "From a file" and not icc:
+                messagebox.showinfo("Colour profile", "Choose the profile "
+                                    "file first: press File...", parent=win)
+                return
+            problem = cs.set_icc(icc, convert)
+            if problem:
+                cs.set_icc(self.cfg.get("icc", ""),
+                           self.cfg.get("icc_convert"))
+                messagebox.showerror("Colour profile", problem, parent=win)
+                return
+            win.destroy()
+            self._use_options(model, extra, high, icc, convert)
+
+        def standard():
+            depth_v.set(8)
+            source_v.set((cs.sources(model) or ["Flatbed"])[0])
+            filter_v.set("None")
+            for var, v in ((b_v, 0), (c_v, 0), (g_v, 1.0), (t_v, 50)):
+                var.set(v)
+            bw_v.set(False)
+            high_v.set(False)
+            icc_v.set("None")
+            conv_v.set(False)
+            win.update_idletasks()
+
+        def ask():
+            win.destroy()
+            self._learn(model, then=self.scanner_options)
+
+        r = ttk.Frame(box, style="Side.TFrame")
+        r.pack(fill="x", pady=(12, 0))
+        ttk.Button(r, text="Ask the scanner", style="Small.TButton",
+                   command=ask, state=on(not self.demo
+                                         and cs.driver_installed())).pack(
+            side="left")
+        ttk.Button(r, text="Standard", style="Small.TButton",
+                   command=standard).pack(side="left", padx=8)
+        ttk.Button(r, text="Cancel", command=win.destroy).pack(side="right")
+        ttk.Button(r, text="OK", style="Accent.TButton", command=ok).pack(
+            side="right", padx=(0, 8))
+        win.bind("<Escape>", lambda ev: win.destroy())
+        win.grab_set()
+        self._options_win = {
+            "win": win, "ok": ok, "standard": standard, "values": values,
+            "depth": depth_v, "source": source_v, "filter": filter_v,
+            "brightness": b_v, "contrast": c_v, "gamma": g_v, "bw": bw_v,
+            "level": t_v, "high": high_v, "icc": icc_v, "file": file_v,
+            "convert": conv_v}
+
+    def _use_options(self, model, extra, high_dpi, icc, convert):
+        """Keep and apply what the options dialog was left with."""
+        old = self._extra(model)
+        self.cfg.setdefault("driver", {})[model.key] = extra
+        self.cfg.update(high_dpi=high_dpi, icc=icc, icc_convert=convert)
+        cs.allow_high_dpi(high_dpi)
+
+        def finish(ok=True):
+            if not ok:                 # the driver did not name that area
+                extra["source"] = ""
+                cs.use_source(model, "", self.demo)
+            if extra["source"] != old["source"] or not ok:
+                self.preview = self.preview_raw = None   # another area
+            self.set_model(model)      # resolutions and the size of the area
+            self._show_preview()
+            self._redraw()
+            if not self.demo:
+                self._save_settings()
+            note = self._extra_note(model)
+            self.status.set(
+                "That scan source's area could not be read from the "
+                "scanner; scanning from the glass." if not ok else
+                f"Scanner options: {note}." if note else
+                "Scanner options: standard.")
+        if extra["source"] != old["source"]:
+            self._work("Asking the scanner about that scan source...",
+                       lambda progress: cs.use_source(
+                           model, extra["source"], self.demo),
+                       finish, failed="Could not set the scan source")
+        else:
+            finish()
+
+    def save_deep(self):
+        """Save the 16-bit data of the page (of every page that has some,
+        when there are several) as it came from the scanner."""
+        page = self._page()
+        deep = [p for p in self.pages if p.deep is not None]
+        if page is None or page.deep is None:
+            if not deep:
+                messagebox.showinfo(
+                    "Save 16-bit original",
+                    "No page here has 16-bit data.\n\nSwitch it on under "
+                    "Options... on the Scan tab (colour depth: 16-bit), "
+                    "then scan in colour or gray. Not every scanner offers "
+                    "it: the LiDE 70 does not.")
+                return
+        elif len(deep) == 1 or not messagebox.askyesno(
+                "Save 16-bit original",
+                f"{len(deep)} pages have 16-bit data. Save them all?\n\n"
+                "No saves only the page that is showing."):
+            deep = [page]
+        path = filedialog.asksaveasfilename(
+            initialdir=self.cfg.get("save_dir") or None,
+            initialfile="scan-16bit", defaultextension=".tif",
+            filetypes=[("TIFF image, 16 bits per colour", "*.tif"),
+                       ("PNG image, 16 bits per colour", "*.png")])
+        if not path:
+            return
+        self.cfg["save_dir"] = os.path.dirname(path)
+        path = Path(path)
+        names = [path] if len(deep) == 1 else [
+            path.with_name(f"{path.stem}_{n}{path.suffix}")
+            for n in range(1, len(deep) + 1)]
+
+        def job(progress):
+            out = []
+            for n, (p, name) in enumerate(zip(deep, names)):
+                out.append(cs.save_deep(p.deep, p.dpi, name))
+                progress(100 * (n + 1) / len(deep))
+            return out
+
+        def done(files):
+            self.status.set(f"Saved {len(files)} 16-bit file"
+                            f"{'s' if len(files) != 1 else ''}: {files[0]}")
+        self._work("Saving the 16-bit original...", job, done,
+                   failed="Save failed")
 
     # ---- one-click profiles ----
     def _quick_dir(self):
