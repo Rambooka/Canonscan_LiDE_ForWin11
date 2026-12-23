@@ -26,6 +26,9 @@ and N1220U) use the same drivers and are in the scanner list, untried.
   as it came
 - Split several photos on the glass into separate pages, straighten, crop,
   rotate, brightness / contrast, negative colours
+- Pale items on the white lid (photo-booth strips, cards, prints with a
+  white border) are found by the faint shadow at the edge of their paper,
+  so they come out whole and level, not cut down to their dark parts
 - Stitch several overlapping scans of a poster or large photo into one
   picture
 - Book mode (the Book box on the Scan tab, or One click > Book): an open

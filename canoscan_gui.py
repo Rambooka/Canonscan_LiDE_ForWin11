@@ -2102,7 +2102,7 @@ class ScannerApp:
             if book:
                 items, remark = self._book_pages(img, straighten)
             elif split:
-                items = cs.split_items(img, straighten)
+                items = cs.split_items(img, straighten, dpi)
             elif straighten:
                 items = [cs.straighten(img)[0]]
             else:
@@ -2190,7 +2190,7 @@ class ScannerApp:
                     "Gray" if bw else mode, dpi, area, progress, model=model,
                     cancel=self._cancel, extra=extra,
                     live=lambda pic, part: self._on_live(area, pic, part))
-                return book.card_item(img)
+                return book.card_item(img, dpi)
             self.set_view("glass")
             self._work(f"Scanning side {number} of the card...", job, then,
                        timed=True,

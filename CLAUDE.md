@@ -48,6 +48,7 @@ There is no kernel driver. The stack is:
 | `tests/scan_all_dpi.py` | Scans the whole glass at every dpi through `scan()` and prints a summary |
 | `tests/driver_options_test.py` | The scanner options and the 16-bit / colour-profile files, against `tests/fake_scanimage.py`, a stand-in for `scanimage`; no scanner needed |
 | `tests/book_test.py` | Book mode and ID card mode on drawn spreads and cards; no scanner needed |
+| `tests/split_test.py` | "Split into separate items" on drawn scans, above all pale items on the white lid; no scanner needed |
 | `docs/images/` | Screenshots used in this file |
 | `assets/` | The app icon (`canoscan.ico`, `canoscan.png`) and `make_icon.py`, which draws it |
 | `README.md`, `sane/README.md` | Short introduction for GitHub; versions, licences and sources of the bundled driver files |
@@ -311,6 +312,30 @@ Tkinter ships with Python.
   `canoscan.log` gets an "expected ... from the spool file" line. For those
   drivers the spool file is also the progress: `scanimage`'s own percentage
   only runs while the finished picture is handed over.
+- **Pale items on the white lid** (`_sheets()` in `canoscan.py`). A
+  photo-booth strip, a business card or a print with a white border shows
+  only its dark parts against the lid: the paper itself looks like empty
+  glass, so "Split into separate items" used to cut one strip into two
+  files with the pale ends missing. What gives the paper away is the thin
+  shadow along its edges (20 to 35 gray levels on the LiDE 70, often on two
+  sides only). `_sheets()` finds long, thin, straight, faint lines that
+  run over empty glass (a black-hat filter, then Hough lines at about
+  100 dpi); a line with something lying beside it within 12 mm, on one side
+  only, is an edge of a paper. The paper is the rectangle along that line
+  around the other edges square or parallel to it and whatever lies on it;
+  `_cut_sheet()` turns it level by the line's own angle. Things to know:
+  - A line darker than 80 levels is taken for a printed rule, not a shadow,
+    so ruled documents are split as before.
+  - Two edges meeting at a corner are stronger evidence: the print may
+    then start up to 30 mm in.
+  - Where only one edge shows, the paper is taken as far as its print
+    goes, plus 1.5 mm. With no edge showing at all nothing has changed:
+    the dark parts only.
+  - `split_items()`, `find_items()`, Auto-select (`detect_content()`) and
+    the ID card (`book.card_item()`) all use it. Pass the scan's `dpi`
+    where it is known; without it the long side is taken for 297 mm.
+  - Needs OpenCV; without it pale items are found as before.
+  - `tests/split_test.py` draws the cases.
 - **Book mode** (`book.py`): `find_binding()` takes, for every column and
   every row of the scan, the brighter part of it (the 85th percentile). On a
   page that is the paper between the lines, however dense the text; in the
@@ -332,10 +357,12 @@ Tkinter ships with Python.
   window has no switch for it yet.
 - **ID card mode** (`book.py`, `scan_id_card()` in the window): each side is
   a scan of the top 130 mm of the glass at 300 dpi, so the card can lie
-  anywhere near the top. `card_item()` levels the whole scan before cutting
-  the card out, not the cut-out: around a tight cut-out there is no glass
-  left, and a plain, pale card is then taken for glass (`split_items()`
-  still has that weakness with plain items). `id_page()` puts the sides on
+  anywhere near the top. `card_item()` takes the card by the edges of its
+  paper where they show (see pale items above). Otherwise it levels the
+  whole scan before cutting the card out, not the cut-out: around a tight
+  cut-out there is no glass left, and a plain, pale card is then taken for
+  glass (`split_items()` still levels the cut-out, so a plain card whose
+  edges cast no shadow can come out too small there). `id_page()` puts the sides on
   an A4 page at true size, 12 mm apart.
 - **Stitching** (`stitch.py`) places each part on the picture so far in
   three steps: a coarse search over every quarter turn and every degree from

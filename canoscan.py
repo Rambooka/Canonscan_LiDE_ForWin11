@@ -1523,13 +1523,294 @@ def detect_content(img, bed=(BED_W, BED_H)):
     y0 = max(0.0, (bb[1] + my) / sy - 1)
     x1 = min(bed[0], (bb[2] + mx) / sx + 1)
     y1 = min(bed[1], (bb[3] + my) / sy + 1)
+    # pale items reach as far as their paper, not just their dark parts
+    for box, sheet in _items(img, dpi=img.width / bed[0] * 25.4):
+        if sheet:
+            x0 = min(x0, max(0.0, box[0] * bed[0] / img.width - 1))
+            y0 = min(y0, max(0.0, box[1] * bed[1] / img.height - 1))
+            x1 = max(x1, min(bed[0], box[2] * bed[0] / img.width + 1))
+            y1 = max(y1, min(bed[1], box[3] * bed[1] / img.height + 1))
     if x1 - x0 < MIN_MM or y1 - y0 < MIN_MM:
         return None
     return (x0, y0, x1 - x0, y1 - y0)
 
 
-def find_items(img, min_frac=0.004):
+def find_items(img, min_frac=0.004, dpi=None):
     """Pixel boxes (x0, y0, x1, y1) of the separate items in a scan."""
+    return [box for box, _ in _items(img, min_frac, dpi)]
+
+
+def _items(img, min_frac=0.004, dpi=None):
+    """The items in a scan as (box, sheet) pairs. `sheet` is None for an
+    item that stands out from the glass by itself, and the paper's outline
+    (see _sheets) for a pale one found by the edge of its paper."""
+    boxes = _dark_items(img, min_frac)
+    found = []
+    for sheet in _sheets(img, dpi):
+        mine = [b for b in boxes if sheet["holds"]((b[0] + b[2]) / 2,
+                                                   (b[1] + b[3]) / 2)]
+        if not mine:
+            continue                # an edge with nothing on the paper
+        boxes = [b for b in boxes if b not in mine]
+        xs = [x for x, _ in sheet["corners"]]
+        ys = [y for _, y in sheet["corners"]]
+        found.append(((max(0, int(min(xs))), max(0, int(min(ys))),
+                       min(img.width, int(max(xs)) + 1),
+                       min(img.height, int(max(ys)) + 1)), sheet))
+    found += [(b, None) for b in boxes]
+    band = max(1, img.height // 6)        # reading order: rows, then columns
+    found.sort(key=lambda it: (it[0][1] // band, it[0][0]))
+    return found
+
+
+SHEET_PX_MM = 4      # the paper-edge search works at about 100 dpi
+SHEET_MARGIN = 12    # mm: how far from its paper's edge an item's print starts
+SHEET_CORNER = 30    # mm: the same, when two edges meet at a corner
+SHEET_FULL = 0.85    # an item this full of print needs no paper edge
+SHEET_DARKEST = 80   # a paper's shadow is faint; a darker line is printed
+
+
+def _sheets(img, dpi=None):
+    """Pale items, found by the edge of their paper.
+
+    A white card or a photo with a pale border on a white lid shows only
+    its dark parts: the paper itself looks like the empty glass. What
+    gives it away is the thin shadow along the paper's edges. So: look for
+    long, thin, straight dark lines that run over empty glass and have
+    everything near them on one side. Such a line is an edge of the paper;
+    the paper is the rectangle, lying along that line, around the line and
+    what lies beside it.
+
+    Returns a list of {"angle": degrees the long edge is turned by,
+    "corners": the paper's four corners in pixels of `img`,
+    "holds": holds(x, y), is this point on the paper}. Needs OpenCV;
+    without it there are no sheets and pale items are found by their dark
+    parts only, as before."""
+    try:
+        import numpy as np
+        import cv2
+    except ImportError:
+        return []
+    long_side = max(img.size)
+    side = round(long_side * SHEET_PX_MM * 25.4 / dpi) if dpi else 1200
+    side = min(long_side, max(400, min(2000, side)))
+    im = img.convert("RGB")
+    im.thumbnail((side, side))
+    a = np.asarray(im)
+    h, w = a.shape[:2]
+    f = img.width / w
+    mm = dpi / 25.4 / f if dpi else max(h, w) / 297.0   # pixels per mm here
+    if min(h, w) < 30 * mm:
+        return []
+    # thin dark lines: darker than what lies on both sides of them
+    g = np.ascontiguousarray(a.min(axis=2))
+    k = max(5, int(round(1.8 * mm)) | 1)
+    hat = cv2.morphologyEx(g, cv2.MORPH_BLACKHAT, cv2.getStructuringElement(
+        cv2.MORPH_RECT, (k, k)))
+    thin = (hat >= 10).astype(np.uint8) * 255
+    edge = max(2, int(round(2.5 * mm)))    # not the shadow of the glass's rim
+    thin[:edge] = thin[-edge:] = 0
+    thin[:, :edge] = thin[:, -edge:] = 0
+    cv2.setRNGSeed(7)                      # the same lines every time
+    segs = cv2.HoughLinesP(thin, 1, np.pi / 720, threshold=int(8 * mm),
+                           minLineLength=int(25 * mm), maxLineGap=int(3 * mm))
+    if segs is None:
+        return []
+    segs = np.asarray(segs, np.float32).reshape(-1, 4)
+    small = _content_mask(img)
+    solid = np.asarray(small.resize((w, h), Image.NEAREST)) > 0
+    # what stands out from the glass, in pieces as _dark_items sees them
+    _, labels = cv2.connectedComponents((np.asarray(small.filter(
+        ImageFilter.MaxFilter(5)).resize((w, h), Image.NEAREST)) > 0)
+        .astype(np.uint8))
+    ys, xs = np.nonzero(solid[::2, ::2])   # every fourth pixel will do
+    if not len(xs):
+        return []
+    xs, ys = xs * 2, ys * 2
+    piece = labels[ys, xs]
+    xs, ys = xs.astype(np.float32), ys.astype(np.float32)
+
+    lines = []                             # those that run over empty glass
+    for x0, y0, x1, y1 in segs:
+        length = float(np.hypot(x1 - x0, y1 - y0))
+        if (abs(x1 - x0) < length * 0.02 and length > 0.6 * h) or \
+                (abs(y1 - y0) < length * 0.02 and length > 0.8 * w):
+            continue       # a streak of the sensor, the rim of the glass
+        n = max(2, int(length))
+        lx = np.clip(np.linspace(x0, x1, n).round().astype(int), 0, w - 1)
+        ly = np.clip(np.linspace(y0, y1, n).round().astype(int), 0, h - 1)
+        if solid[ly, lx].mean() > 0.3:
+            continue                       # a line in a picture or of text
+        # the exact line, from the dark pixels along it
+        near = np.zeros((h, w), np.uint8)
+        cv2.line(near, (int(x0), int(y0)), (int(x1), int(y1)), 255, 5)
+        py, px = np.nonzero(near & thin)
+        if len(px) < 0.5 * length or hat[py, px].mean() > SHEET_DARKEST:
+            continue                       # broken, or printed: too dark
+        vx, vy, cx, cy = (float(v) for v in np.ravel(cv2.fitLine(
+            np.stack([px, py], 1).astype(np.float32), cv2.DIST_L2, 0, .01,
+            .01)))
+        lines.append({"len": length, "d": (vx, vy), "at": (cx, cy),
+                      "ends": ((float(x0), float(y0)),
+                               (float(x1), float(y1)))})
+    lines.sort(key=lambda ln: -ln["len"])
+    del lines[40:]
+    tol, reach, sheets = 1.5 * mm, SHEET_MARGIN * mm, []
+    onward_mm = 8 * mm
+    for ln in lines:
+        (x0, y0), (x1, y1) = ln["ends"]
+        if any(s["holds"]((x0 + x1) / 2 * f, (y0 + y1) / 2 * f, 2 * tol * f)
+               for s in sheets):
+            continue                       # an edge of a paper already found
+        (dx, dy), (cx, cy) = ln["d"], ln["at"]
+
+        def frame(x, y, dx=dx, dy=dy, cx=cx, cy=cy):
+            # along the line, and away from it
+            return ((x - cx) * dx + (y - cy) * dy,
+                    -(x - cx) * dy + (y - cy) * dx)
+        u, v = frame(xs, ys)
+        ua, ub = sorted((frame(x0, y0)[0], frame(x1, y1)[0]))
+        beside = (u >= ua - 2 * mm) & (u <= ub + 2 * mm)
+        # the paper is on the side where something lies close to the edge
+        gaps = [float(side[side > tol].min()) if (side > tol).any()
+                else float("inf") for side in (v[beside], -v[beside])]
+        # a second edge square to this one, meeting it at a corner, shows
+        # which side the paper is on, and that it is a paper: its print
+        # may then start further in
+        far, corner = None, 3 * mm
+        for other in lines:
+            ox, oy = other["d"]
+            if other is ln or abs(ox * dx + oy * dy) > 0.0523:
+                continue
+            for i, end in enumerate(other["ends"]):
+                eu, ev = frame(*end)
+                if abs(ev) <= corner and min(abs(eu - ua),
+                                             abs(eu - ub)) <= corner:
+                    far = frame(*other["ends"][1 - i])[1]
+            if far is not None:
+                break
+        if far is not None and abs(far) > corner:
+            near_by = SHEET_CORNER * mm
+            side = 0 if far > 0 else 1
+            if gaps[side] > near_by:
+                continue
+        else:
+            near_by = reach
+            if min(gaps) > reach or (max(gaps) <= reach
+                                     and max(gaps) < 1.5 * min(gaps)):
+                continue                   # nothing beside it, or both sides
+            side = 0 if gaps[0] <= gaps[1] else 1
+        if side:
+            dx, dy = -dx, -dy
+            u, v, ua, ub = -u, -v, -ub, -ua
+            frame = (lambda x, y, dx=dx, dy=dy, cx=cx, cy=cy:
+                     ((x - cx) * dx + (y - cy) * dy,
+                      -(x - cx) * dy + (y - cy) * dx))
+        on = np.isin(piece, np.unique(piece[beside & (v >= -tol)
+                                            & (v <= near_by)]))
+        if on.sum() * 4 < (5 * mm) ** 2 or v[on].min() < -tol:
+            continue                 # it runs through a thing: not an edge
+        box = [min(ua, float(u[on].min())), 0.0,
+               max(ub, float(u[on].max())), float(v[on].max())]
+        # the other edges that go with it: same direction or square to it
+        edges = [(True, (ua + ub) / 2, 0.0)]
+        for other in lines:
+            if other is ln:
+                continue
+            ox, oy = other["d"]
+            cos = abs(ox * dx + oy * dy)
+            if 0.0523 < cos < 0.9986:      # more than 3 degrees off either
+                continue
+            (au, av), (bu, bv) = (frame(*end) for end in other["ends"])
+            if min(av, bv) < -tol or not any(
+                    box[0] - reach <= pu <= box[2] + reach
+                    and pv <= box[3] + reach
+                    for pu, pv in ((au, av), (bu, bv))):
+                continue                   # not on this paper
+            box = [min(box[0], au, bu), 0.0, max(box[2], au, bu),
+                   max(box[3], av, bv)]
+            edges.append((cos >= 0.9986, (au + bu) / 2, (av + bv) / 2))
+        # what else lies on the paper: inside it, or, where the far edge
+        # did not show, a little further on between the same two sides
+        rest = {int(lab): (piece == lab) for lab in np.unique(piece[~on])}
+        far_edge = any(along and vm > tol for along, um, vm in edges)
+        more = True
+        while more:
+            more = False
+            for lab, mine in list(rest.items()):
+                lo, hi = float(u[mine].min()), float(u[mine].max())
+                top, low = float(v[mine].min()), float(v[mine].max())
+                inside = box[0] <= u[mine].mean() <= box[2] \
+                    and 0 <= v[mine].mean() <= box[3]
+                onward = not far_edge and lo >= box[0] - tol \
+                    and hi <= box[2] + tol and -tol <= top <= box[3] + onward_mm
+                if inside or onward:
+                    box = [min(box[0], lo), box[1], max(box[2], hi),
+                           max(box[3], low)]
+                    del rest[lab]
+                    more = True
+        # a side with an edge on it is cut just inside the shadow; one
+        # without (the edge did not show there) gets a little room
+        room = [1.5 * mm] * 4
+        for along, um, vm in edges:
+            for i, (value, limit) in enumerate(
+                    ((um, box[0]), (vm, box[1]), (um, box[2]), (vm, box[3]))):
+                if along == (i % 2 == 1) and abs(value - limit) <= tol:
+                    room[i] = -0.4 * mm
+        box = [box[0] - room[0], box[1] - room[1],
+               box[2] + room[2], box[3] + room[3]]
+        if box[2] - box[0] < 10 * mm or box[3] - box[1] < 10 * mm:
+            continue
+        dark = ((u >= box[0]) & (u <= box[2]) & (v >= box[1])
+                & (v <= box[3])).sum() * 4
+        size = (box[2] - box[0]) * (box[3] - box[1])
+        if dark >= SHEET_FULL * size or size > 0.9 * w * h:
+            continue           # it stands out by itself: found as before
+
+        def place(uu, vv, dx=dx, dy=dy, cx=cx, cy=cy):
+            return ((cx + uu * dx - vv * dy) * f, (cy + uu * dy + vv * dx) * f)
+
+        def holds(x, y, grow=0.0, box=tuple(box), frame=frame):
+            uu, vv = frame(x / f, y / f)
+            g_ = grow / f
+            return box[0] - g_ <= uu <= box[2] + g_ \
+                and box[1] - g_ <= vv <= box[3] + g_
+        sheets.append({
+            "angle": math.degrees(math.atan2(dy, dx)),
+            "corners": [place(box[0], box[1]), place(box[2], box[1]),
+                        place(box[2], box[3]), place(box[0], box[3])],
+            "holds": holds})
+    return sheets
+
+
+def _cut_sheet(img, sheet):
+    """The paper of a sheet (see _sheets), cut out and made level."""
+    turn = (sheet["angle"] + 45) % 90 - 45       # the smaller turn
+    xs = [x for x, _ in sheet["corners"]]
+    ys = [y for _, y in sheet["corners"]]
+    x0, y0 = max(0, int(min(xs)) - 2), max(0, int(min(ys)) - 2)
+    part = img.crop((x0, y0, min(img.width, int(max(xs)) + 3),
+                     min(img.height, int(max(ys)) + 3)))
+    if abs(turn) < 0.05:
+        level, pts = part, [(x - x0, y - y0) for x, y in sheet["corners"]]
+    else:
+        level = rotate_fine(part, turn, expand=True)
+        c, s = math.cos(math.radians(turn)), math.sin(math.radians(turn))
+        pts = [(level.width / 2 + (x - x0 - part.width / 2) * c
+                + (y - y0 - part.height / 2) * s,
+                level.height / 2 - (x - x0 - part.width / 2) * s
+                + (y - y0 - part.height / 2) * c) for x, y in sheet["corners"]]
+    box = (max(0, round(min(x for x, _ in pts))),
+           max(0, round(min(y for _, y in pts))),
+           min(level.width, round(max(x for x, _ in pts))),
+           min(level.height, round(max(y for _, y in pts))))
+    if box[2] - box[0] < 16 or box[3] - box[1] < 16:
+        return part
+    return level.crop(box)
+
+
+def _dark_items(img, min_frac=0.004):
+    """Boxes of the items that stand out from the empty glass."""
     mask = _content_mask(img).filter(ImageFilter.MaxFilter(5))  # close gaps
     w, h = mask.size
     px = mask.load()
@@ -1582,12 +1863,9 @@ def find_items(img, min_frac=0.004):
         found.append((max(0, round((x0 + 1) * fx)), max(0, round((y0 + 1) * fy)),
                       min(img.width, round(x1 * fx)),
                       min(img.height, round(y1 * fy))))
-    keep = [b for b in found if not any(
+    return [b for b in found if not any(
         o is not b and o[0] <= b[0] and o[1] <= b[1] and o[2] >= b[2]
         and o[3] >= b[3] for o in found)]
-    band = max(1, img.height // 6)        # reading order: rows, then columns
-    keep.sort(key=lambda b: (b[1] // band, b[0]))
-    return keep
 
 
 SMALL_TILT = 8.0     # up to here the picture's own lines give the angle
@@ -1690,12 +1968,16 @@ def crop_to_content(img):
     return img.crop(box)
 
 
-def split_items(img, straighten=True):
-    """Cut a scan into its separate items, each levelled and trimmed."""
+def split_items(img, straighten=True, dpi=None):
+    """Cut a scan into its separate items, each levelled and trimmed.
+    `dpi` (the scan's resolution) makes the search for pale items exact."""
     out = []
-    for box in find_items(img):
+    for box, sheet in _items(img, dpi=dpi):
+        if sheet and straighten:           # a pale item: its paper, level
+            out.append(_cut_sheet(img, sheet))
+            continue
         item = img.crop(box)
-        if straighten:
+        if straighten and not sheet:
             angle = deskew_angle(item)
             if angle:
                 item = crop_to_content(rotate_fine(item, angle, expand=True))
@@ -1945,7 +2227,7 @@ def main():
                 f"\rside {n}: {v:5.1f}%", end="", flush=True), model=model,
                 extra=extra)
             print()
-            sides.append(book.card_item(img))
+            sides.append(book.card_item(img, a.dpi))
         pages.append((book.id_page(sides[0], sides[1], a.dpi,
                                    (min(210.0, model.bed[0]), 297.0)), a.dpi))
     for n in range(1, 0 if a.id_card else a.pages + 1):
@@ -1977,7 +2259,7 @@ def main():
             items = book.arrange(
                 halves, (90 if sideways else 0) if turn is None else turn)
         elif a.split:
-            items = split_items(img, a.straighten)
+            items = split_items(img, a.straighten, a.dpi)
         else:
             if a.straighten:
                 img = straighten(img)[0]

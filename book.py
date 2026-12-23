@@ -201,18 +201,25 @@ def arrange(halves, degrees, right_to_left=False):
 
 # ---------------------------------------------------------- ID card ----
 
-def card_item(img):
+def card_item(img, dpi=None):
     """The card in a scan of part of the glass: the largest item on it,
     levelled and trimmed, lying on its long side. The whole scan comes
     back if nothing stands out from the glass."""
+    def area(b):
+        return (b[2] - b[0]) * (b[3] - b[1])
+
     def largest(picture):
         boxes = cs.find_items(picture)
-        return max(boxes, key=lambda b: (b[2] - b[0]) * (b[3] - b[1])) \
-            if boxes else None
+        return max(boxes, key=area) if boxes else None
 
-    box = largest(img)
-    if box is None:
+    found = cs._items(img, dpi=dpi)
+    if not found:
         return img
+    box, sheet = max(found, key=lambda it: area(it[0]))
+    if sheet:                  # a pale card, found by the edge of its paper
+        item = cs._cut_sheet(img, sheet)
+        return item.transpose(Image.ROTATE_90) \
+            if item.height > item.width else item
     # Level the whole scan, not the cut-out: around the cut-out there is no
     # glass left to tell a plain, pale card from.
     angle = cs.deskew_angle(img.crop(box))
