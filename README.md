@@ -28,8 +28,9 @@ and N1220U) use the same drivers and are in the scanner list, untried.
 - Stitch several overlapping scans of a poster or large photo into one
   picture
 - Repair old photos: fix faded or red-tinted colours, remove dust and
-  scratches, paint over an object to remove it, fix red eyes, click
-  something white to balance the colours
+  scratches, paint over an object to remove it (optionally with an AI
+  model that runs on your PC), fix red eyes, click something white to
+  balance the colours
 - Clean up: remove the dot pattern of printed pictures, reduce noise,
   whiten paper and remove show-through, remove punch holes, skip blank
   pages
@@ -52,6 +53,9 @@ and N1220U) use the same drivers and are in the scanner list, untried.
 
 `python canoscan.py --demo` opens the window with a simulated scanner.
 `python canoscan.py --help` lists the command-line options.
+
+To get one file that runs on a PC without Python, run `build_exe.bat`: it
+makes `dist\CanoScan.exe` (about 90 MB).
 
 ## More
 

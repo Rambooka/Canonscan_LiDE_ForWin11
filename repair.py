@@ -8,7 +8,11 @@ colour() and remove_dust() need numpy; remove_object() also needs OpenCV
 (`opencv-python-headless`), which fills the painted area from its
 surroundings. All three take and return PIL images in mode RGB or L.
 """
+import hashlib
 import math
+import os
+import threading
+import urllib.request
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter
@@ -17,6 +21,8 @@ try:                       # optional: only remove_object() cannot do without
     import cv2
 except ImportError:
     cv2 = None
+
+from app_paths import APP_DIR, MODEL_DIR
 
 
 class RepairError(RuntimeError):
@@ -260,8 +266,11 @@ def _halve(img, hole):
             share < 2)
 
 
-def _patch_level(img, hole, nnf, rng, rounds):
+def _patch_level(img, hole, nnf, rng, rounds, guide=None):
     """One size of the patch-matching fill: (picture, matches) or None.
+
+    With a `guide` (a picture of what the hole should roughly look like),
+    patches are matched against the guide instead of the guess so far.
 
     Every patch that touches the hole looks for the patch outside the hole
     that is most like it (`nnf`, its centre per pixel); the hole is then
@@ -301,7 +310,13 @@ def _patch_level(img, hole, nnf, rng, rounds):
     # What a patch knows for sure (pixels outside the hole) counts for more
     # than what is only a guess so far.
     sure = np.where(np.pad(hole, r).reshape(-1)[tbase[:, None] + offs],
-                    0.3, 1.0).astype(np.float32)
+                    0.3 if guide is None else 0.7, 1.0).astype(np.float32)
+    wanted = None
+    if guide is not None:
+        g = img.copy()
+        g[hy, hx] = guide[hy, hx]
+        wanted = np.pad(g, ((r, r), (r, r), (0, 0)), mode="edge").reshape(
+            -1, ch)[tbase[:, None] + offs]
 
     def padded():
         return np.pad(img, ((r, r), (r, r), (0, 0)), mode="edge").reshape(
@@ -321,11 +336,11 @@ def _patch_level(img, hole, nnf, rng, rounds):
                 total[ok] += wj
         img[hy, hx] = acc / total[:, None]
 
-    if nnf is not None:                # a first guess from the size below
+    if nnf is not None and wanted is None:   # a first guess from below
         vote(padded(), np.ones(n, np.float32))
     for _ in range(rounds):
         flat = padded()
-        mine = flat[tbase[:, None] + offs]
+        mine = flat[tbase[:, None] + offs] if wanted is None else wanted
 
         def cost_of(sel, cy, cx):
             d = flat[((cy + r) * wp + cx + r)[:, None] + offs] - mine[sel]
@@ -399,9 +414,13 @@ def _tone_shift(img, hole):
     return shift
 
 
-def _patch_fill(src, hole, progress=None):
+def _patch_fill(src, hole, progress=None, guide=None):
     """Fill the hole of a picture (h, w, c) uint8 with matching pieces of
-    the rest of it. None when there is too little picture left to use."""
+    the rest of it. None when there is too little picture left to use.
+
+    `guide` (h, w, c) says what belongs in the hole (the AI's answer): the
+    pieces are then chosen to look like it, so the fill has the guide's
+    shapes and the picture's own sharpness and grain."""
     rng = np.random.default_rng(7)
     hf, wf, ch = src.shape
     full = src.astype(np.float32)
@@ -424,8 +443,16 @@ def _patch_fill(src, hole, progress=None):
            and len(levels) < 6):
         levels.append(_halve(*levels[-1]))
     img, hl = levels[-1]
-    first = cv2.inpaint(np.clip(img, 0, 255).astype(np.uint8),
-                        hl.astype(np.uint8) * 255, 3, cv2.INPAINT_TELEA)
+    guides = None
+    if guide is not None:              # the guide at every size
+        guides = [cv2.resize(guide.astype(np.float32), (lv.shape[1],
+                             lv.shape[0]), interpolation=cv2.INTER_AREA
+                             ).reshape(lv.shape[0], lv.shape[1], ch)
+                  for _, lv in levels]
+        first = guides[-1]
+    else:
+        first = cv2.inpaint(np.clip(img, 0, 255).astype(np.uint8),
+                            hl.astype(np.uint8) * 255, 3, cv2.INPAINT_TELEA)
     img = img.copy()
     img[hl] = first.reshape(img.shape)[hl]
     nnf = None
@@ -441,7 +468,10 @@ def _patch_fill(src, hole, progress=None):
             nnf[none] = -1
             img = base
         rounds = 8 if depth == len(levels) - 1 else 4 if depth else 3
-        done = _patch_level(img, hl, nnf, rng, rounds)
+        if guides:                     # only the search is repeated
+            rounds = 3 if depth == len(levels) - 1 else 2
+        done = _patch_level(img, hl, nnf, rng, rounds,
+                            guides[depth] if guides else None)
         if done is None:
             return None
         img, nnf, near = done
@@ -529,7 +559,163 @@ def _smooth_fill(src, mask, diameter):
     return out
 
 
-def remove_object(img, stroke, diameter, progress=None, simple=False):
+# ---- the AI fill: LaMa ("large mask inpainting"), as published by OpenCV ----
+
+MODEL_NAME = "inpainting_lama_2025jan.onnx"
+MODEL_URL = ("https://huggingface.co/opencv/inpainting_lama/resolve/main/"
+             + MODEL_NAME)
+MODEL_BYTES = 92591623
+MODEL_SHA256 = ("7df918ac3921d3daf0aae1d219776cf0"
+                "dc4e4935f035af81841b40adcf74fdf2")
+AI_SIDE = 512         # the model works on pictures of this size
+AI_SHARP = 1.3        # its answer is used as it is up to this enlargement
+_net = None
+_net_lock = threading.Lock()
+
+
+def model_file():
+    """Where the model is, or where a download would put it. A packaged
+    app also takes a `models` folder beside the .exe or one folder up
+    (dist\\CanoScan.exe inside the project), to save a second download."""
+    for folder in (MODEL_DIR, APP_DIR / "models", APP_DIR.parent / "models"):
+        if (folder / MODEL_NAME).is_file():
+            return folder / MODEL_NAME
+    return MODEL_DIR / MODEL_NAME
+
+
+def ai_ready():
+    """True when the AI fill can be used: OpenCV and the model are there."""
+    return cv2 is not None and model_file().is_file()
+
+
+def download_model(progress=None, cancel=None):
+    """Fetch the AI model (88 MB) from OpenCV's page and check it arrived
+    whole. Carries on where an interrupted download stopped."""
+    target = MODEL_DIR / MODEL_NAME
+    part = target.with_name(target.name + ".part")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    have = part.stat().st_size if part.exists() else 0
+    if have > MODEL_BYTES:
+        part.unlink()
+        have = 0
+    try:
+        if have < MODEL_BYTES:
+            req = urllib.request.Request(MODEL_URL, headers={
+                "User-Agent": "CanoScan", "Range": f"bytes={have}-"})
+            with urllib.request.urlopen(req, timeout=60) as r:
+                if r.status != 206:        # the server starts from the top
+                    have = 0
+                with open(part, "ab" if have else "wb") as f:
+                    while True:
+                        if cancel and cancel.is_set():
+                            raise RepairError("Download stopped. It carries "
+                                              "on from here next time.")
+                        block = r.read(1 << 16)
+                        if not block:
+                            break
+                        f.write(block)
+                        have += len(block)
+                        if progress:
+                            progress(min(99.0, 100 * have / MODEL_BYTES))
+    except OSError as e:
+        raise RepairError(f"The download did not finish: {e}\n\n"
+                          "Try again: it carries on where it stopped.")
+    digest = hashlib.sha256()
+    with open(part, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            digest.update(block)
+    if digest.hexdigest() != MODEL_SHA256:
+        part.unlink()
+        raise RepairError("The downloaded file is damaged; it was deleted. "
+                          "Try again.")
+    os.replace(part, target)
+    return target
+
+
+def ai_loaded():
+    return _net is not None
+
+
+def load_model():
+    """Read the model into memory. OpenCV takes about half a minute over
+    it, once per run; warm_up() does it ahead of time."""
+    global _net
+    with _net_lock:
+        if _net is None:
+            try:
+                _net = cv2.dnn.readNetFromONNX(str(model_file()))
+            except cv2.error as e:
+                raise RepairError(f"The AI model could not be loaded: {e}")
+    return _net
+
+
+def warm_up():
+    """Start loading the model in the background, if it is there."""
+    def run():
+        try:
+            load_model()
+        except RepairError:
+            pass                           # the fill itself will report it
+    if ai_ready() and _net is None:
+        threading.Thread(target=run, daemon=True).start()
+
+
+def _ai_guess(src, hole):
+    """What the AI thinks belongs in the hole: float32, the size of src
+    (h, w, c). The model sees the surroundings at AI_SIDE pixels, so the
+    answer has the right shapes but is soft when the area is larger."""
+    net = load_model()
+    h, w, ch = src.shape
+    ys, xs = np.nonzero(hole)
+    # a square window: the hole in the middle, as much around it again
+    side = int(min(max(h, w), max(AI_SIDE // 2, 2.2 * max(
+        ys.max() - ys.min() + 1, xs.max() - xs.min() + 1))))
+    cy, cx = (ys.min() + ys.max()) // 2, (xs.min() + xs.max()) // 2
+    y0 = int(np.clip(cy - side // 2, 0, max(0, h - side)))
+    x0 = int(np.clip(cx - side // 2, 0, max(0, w - side)))
+    y1, x1 = min(h, y0 + side), min(w, x0 + side)
+    if (ys.min() < y0 or xs.min() < x0 or ys.max() >= y1 or xs.max() >= x1):
+        y0, x0, y1, x1 = 0, 0, h, w        # a long thin stroke: take it all
+    win = src[y0:y1, x0:x1]
+    # blue first, as in OpenCV's own example for this model
+    win = np.repeat(win, 3, axis=2) if ch == 1 else win[..., ::-1]
+    wh = hole[y0:y1, x0:x1].astype(np.uint8)
+    wh = cv2.dilate(wh, np.ones((5, 5), np.uint8))     # no rim left behind
+    pad_y, pad_x = max(0, win.shape[1] - win.shape[0]), max(
+        0, win.shape[0] - win.shape[1])    # mirror it out to a square
+    sq = cv2.copyMakeBorder(win, 0, pad_y, 0, pad_x, cv2.BORDER_REFLECT_101)
+    sq_hole = cv2.copyMakeBorder(wh, 0, pad_y, 0, pad_x, cv2.BORDER_CONSTANT)
+    n = sq.shape[0]
+    small = cv2.resize(sq, (AI_SIDE, AI_SIDE), interpolation=cv2.INTER_AREA
+                       if n > AI_SIDE else cv2.INTER_CUBIC)
+    small_hole = cv2.resize(sq_hole, (AI_SIDE, AI_SIDE),
+                            interpolation=cv2.INTER_NEAREST)
+    if n > AI_SIDE:                        # thin strokes must not vanish
+        small_hole |= (cv2.resize(sq_hole.astype(np.float32), (AI_SIDE,
+                       AI_SIDE), interpolation=cv2.INTER_AREA) > 0.05
+                       ).astype(np.uint8)
+    try:
+        with _net_lock:
+            net.setInput(cv2.dnn.blobFromImage(
+                np.ascontiguousarray(small), 1 / 255.0), "image")
+            net.setInput(small_hole.astype(np.float32)[None, None], "mask")
+            answer = net.forward()[0]
+    except cv2.error as e:
+        raise RepairError(f"The AI fill failed: {e}")
+    answer = np.clip(np.transpose(answer, (1, 2, 0)), 0, 255)[..., ::-1]
+    big = cv2.resize(answer, (n, n), interpolation=cv2.INTER_CUBIC)
+    big = big[:win.shape[0], :win.shape[1]]
+    if ch == 1:
+        big = big.mean(axis=2, keepdims=True)
+    guess = src.astype(np.float32)
+    part = guess[y0:y1, x0:x1]
+    inside = hole[y0:y1, x0:x1]
+    part[inside] = big[inside]
+    return guess, n / AI_SIDE
+
+
+def remove_object(img, stroke, diameter, progress=None, simple=False,
+                  ai=False):
     """Remove what was painted over and fill the gap convincingly.
 
     `stroke` is the brush path, a list of (x, y) in image pixels; `diameter`
@@ -539,7 +725,12 @@ def remove_object(img, stroke, diameter, progress=None, simple=False):
 
     The gap is rebuilt from matching pieces of the picture around it
     (_patch_fill), so texture, grain and edges carry on through it.
-    `simple` uses the plain smooth fill instead."""
+    `simple` uses the plain smooth fill instead. `ai` first asks the AI
+    model what belongs there (ai_ready() must be true): it understands
+    shapes, so lines, patterns and outlines carry on where the plain fill
+    would only repeat what is nearby. A small gap takes the AI's answer as
+    it is; a large one, where that answer is soft, is rebuilt from pieces
+    of the picture chosen to look like it."""
     if cv2 is None:
         raise RepairError(
             "Removing objects needs the OpenCV package.\n\n"
@@ -568,9 +759,23 @@ def remove_object(img, stroke, diameter, progress=None, simple=False):
         return None
     src = np.asarray(img.crop(box))
     out = None
-    if not simple:
-        planes = src if src.ndim == 3 else src[..., None]
-        out = _patch_fill(planes, np.asarray(mask) > 0, progress)
+    planes = src if src.ndim == 3 else src[..., None]
+    hole = np.asarray(mask) > 0
+    if ai and not simple:
+        if not ai_ready():
+            raise RepairError("The AI model is not there yet.")
+        guess, soft = _ai_guess(planes, hole)
+        if progress:
+            progress(40)
+        if soft > AI_SHARP:            # too soft to use as it is
+            out = _patch_fill(planes, hole, lambda v: progress and progress(
+                40 + 0.6 * v), guess)
+        if out is None:
+            out = planes.copy()
+            out[hole] = np.clip(guess[hole] + 0.5, 0, 255).astype(np.uint8)
+        out = out.reshape(src.shape)
+    elif not simple:
+        out = _patch_fill(planes, hole, progress)
         if out is not None:
             out = out.reshape(src.shape)
     if out is None:

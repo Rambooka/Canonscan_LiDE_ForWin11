@@ -23,9 +23,9 @@ from ctypes import wintypes as wt
 from pathlib import Path
 
 import scanner_models
+from app_paths import APP_DIR, FROZEN, LOG_DIR
 
-APP_DIR = Path(__file__).resolve().parent
-RESULT = APP_DIR / "Log" / "winusb-install.json"
+RESULT = LOG_DIR / "winusb-install.json"
 SUPPORTED = {scanner_models.hwid(pid): name      # USB hardware id -> model
              for _key, pid, name, _backend, _also in scanner_models.SCANNERS}
 WINUSB_INF = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "INF" / "winusb.inf"
@@ -298,13 +298,17 @@ def install_elevated(force=False):
     and wait for it. Returns its result dict; {"cancelled": True} if the
     prompt was declined."""
     try:
-        RESULT.parent.mkdir(exist_ok=True)
+        RESULT.parent.mkdir(parents=True, exist_ok=True)
         RESULT.unlink(missing_ok=True)
     except OSError:
         pass
     exe = Path(sys.executable)
-    quiet = exe.with_name("pythonw.exe")         # no console window
-    args = f'"{Path(__file__).resolve()}" --install --result "{RESULT}"'
+    if FROZEN:                         # CanoScan.exe runs this file itself
+        quiet = exe
+        args = f'--winusb --install --result "{RESULT}"'
+    else:
+        quiet = exe.with_name("pythonw.exe")     # no console window
+        args = f'"{Path(__file__).resolve()}" --install --result "{RESULT}"'
     if force:
         args += " --force"
     info = SHELLEXECUTEINFO(cbSize=sizeof(SHELLEXECUTEINFO),

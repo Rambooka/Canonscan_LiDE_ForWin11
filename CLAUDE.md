@@ -26,9 +26,12 @@ There is no kernel driver. The stack is:
 | --- | --- |
 | `canoscan.py` | Scanner wrapper (`scan`), image helpers, saving, CLI (`main`) |
 | `canoscan_gui.py` | The window (`ScannerApp`, `Page`) |
-| `CanoScan.pyw` | Double-click launcher (no console window), with the system's Python |
+| `CanoScan.pyw` | Double-click launcher (no console window), with the system's Python. Also the start of the packaged `CanoScan.exe` |
 | `CanoScan.bat` | The same, but with the `.venv` environment when `setup.bat` has made one |
 | `requirements.txt`, `setup.bat` | The Python packages the app needs (Pillow, numpy, and OpenCV for removing objects), and a script that creates `.venv` and installs them |
+| `app_paths.py` | Where the app's files are, run from source or packaged as `CanoScan.exe` |
+| `build_exe.bat` | Packs everything into one file, `dist\CanoScan.exe` (PyInstaller) |
+| `models/` | The AI model for removing objects, 88 MB, downloaded on request. Not in git |
 | `repair.py` | Repairs on the **Repair** and **Clean** tabs: colour cast, white point, dust and scratches, removing an object, red eyes, print dots, noise, paper whitening, punch holes, blank-page check (`--fix-colour`, `--dust`) |
 | `stitch.py` | Joins overlapping scans of a large original into one picture (the **Stitch pages into one** button, `--stitch`) |
 | `scanner_models.py` | The list of supported scanners: USB id, name, SANE backend |
@@ -116,10 +119,12 @@ driver** button does every connected supported scanner in one go).
 ```powershell
 .\setup.bat                        # once: make .venv and install Pillow, numpy and OpenCV into it
 .\CanoScan.bat                     # the window, using .venv if it exists
+.\build_exe.bat                    # pack it all into dist\CanoScan.exe (see "The packaged app")
 python canoscan.py                 # GUI
 python canoscan.py --demo          # GUI with a simulated scanner (no hardware)
 python canoscan.py --find          # supported scanners plugged in now, and whether they have a driver
 python canoscan.py --list          # list scanners SANE can see
+python canoscan.py --about         # what this copy is made of, and whether each part works (also the AI model)
 python canoscan.py --scanner lide70 --out scan.png   # name the scanner (default: the one plugged in)
 python canoscan.py --out scan.pdf --dpi 300 --mode color --area 0,0,210,297
 python canoscan.py --out photos.png --split --straighten   # one file per item on the glass, levelled
@@ -249,6 +254,25 @@ Tkinter ships with Python.
     `simple=True` is the old smooth fill (`_smooth_fill`), also the
     fallback when there is too little picture around. Needs OpenCV;
     without it the brush shows a message and does nothing.
+  - *Fill the gap with AI* (a checkbox under the brush; `remove_object(
+    ..., ai=True)`) first asks the LaMa inpainting model what belongs in
+    the gap. The model is OpenCV's own export (`opencv/inpainting_lama` on
+    huggingface.co, Apache licence, 88 MB), run by OpenCV's `dnn` module
+    on the CPU, so nothing else is installed and no scan leaves the PC.
+    The first tick offers to download it (`download_model`: resumes, and
+    checks the SHA-256) into `models/`. The model sees a square of 512 x
+    512 pixels (`_ai_guess`: the gap plus about as much again around it,
+    shrunk to fit). Up to 1.3 times enlargement (`AI_SHARP`) its answer is
+    used as it is. Beyond that the answer is too soft, so it becomes the
+    `guide` of the content-aware fill: `_patch_level` then looks for
+    pieces of the picture that resemble the AI's answer instead of its own
+    guess, and the gap gets the AI's shapes with the scan's sharpness.
+    OpenCV needs about 30 s to read the model, once per run, and then 3 to
+    8 s per stroke. `warm_up()` starts reading it in the background when
+    the brush is switched on with the AI box ticked; a stroke that comes
+    sooner waits and says so. Tried on one scan (a printed box): it
+    carries a straight edge through the gap where the plain fill leaves a
+    step, and it turns half-covered lettering into letter-like blobs.
   - *Click something white or gray* (`white_point`, `adj["balance"]`) is
     the fourth colour adjustment: three gains that make the clicked spot
     neutral. Reset clears it.
@@ -317,6 +341,23 @@ Tkinter ships with Python.
   actual hand-over to Windows could not be tried from the test session
   (Windows refused clipboard access there), so it has only been seen
   working through a stand-in.
+- **The packaged app** (`build_exe.bat` -> `dist\CanoScan.exe`, about
+  90 MB, one file, no Python needed on the PC). PyInstaller packs
+  `CanoScan.pyw`, the Python packages, `sane\bin`, `sane\etc` and the
+  icon. At each start the file unpacks itself to a temporary folder
+  (`sys._MEIPASS`), which is thrown away afterwards, so `app_paths.py`
+  sends everything that must last to `%LOCALAPPDATA%\CanoScan`: `home\`
+  (settings, timings, plustek's calibration), `Log\` and `models\`. Run
+  from source nothing moves: those stay in the project folder. The .exe
+  has no console, so it is also its own driver installer (**Install
+  driver** starts `CanoScan.exe --winusb --install` as administrator) and
+  takes the command-line options of `canoscan.py` (output only shows when
+  redirected to a file). It is not signed: Windows SmartScreen may ask
+  before the first start on another PC. The AI model is not inside; the
+  app downloads it when the AI fill is first ticked, or takes it from a
+  `models` folder beside the .exe or one folder up (so `dist\CanoScan.exe`
+  here uses the project's `models\`). `CanoScan.exe --about > about.txt`
+  checks every part of a packaged copy.
 - **Negative** is a per-page adjustment (`adj["invert"]`), applied first in
   `apply_adjust()`, so it is undone by Reset like the others. It inverts
   the colours; it does not remove the orange mask of colour film negatives

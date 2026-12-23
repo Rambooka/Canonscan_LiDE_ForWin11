@@ -50,7 +50,7 @@ VIEW_CAP = 6000           # the page is prepared at most this big for the view
 BRUSH = "#ff3b6b"
 SAVE_TYPES = [("PDF document (all pages)", "*.pdf"), ("PNG image", "*.png"),
               ("JPEG image", "*.jpg"), ("TIFF image (all pages)", "*.tif")]
-SETTINGS_FILE = cs.SANE_ROOT / "home" / "settings.json"
+SETTINGS_FILE = cs.HOME_DIR / "settings.json"
 # One-click profiles: scan with fixed settings, then do something with the
 # result. "area": "full" (whole glass), "a4" or "selection" (as drawn on the
 # glass, or [left, top, width, height] in mm). "then": "save" (into a folder
@@ -226,7 +226,7 @@ class ScannerApp:
 
         root.title("CanoScan" + ("  (demo)" if demo else ""))
         try:                           # title bar, taskbar and Alt+Tab
-            root.iconbitmap(default=str(cs.APP_DIR / "assets" / "canoscan.ico"))
+            root.iconbitmap(default=str(cs.ASSETS / "canoscan.ico"))
         except tk.TclError:
             pass
         root.geometry(self.cfg.get("geometry") or
@@ -696,6 +696,14 @@ class ScannerApp:
                                   text=str(int(round(v)))),
                                   self._brush_ring()))
         tool(fix_tab, "Paint over an object to remove it", "brush")
+        self.ai_v = tk.BooleanVar(value=bool(self.cfg.get("ai_fill")) and any(
+            f.is_dir() and any(f.glob("*.onnx")) for f in (
+                cs.MODEL_DIR, cs.APP_DIR / "models",
+                cs.APP_DIR.parent / "models")))
+        ttk.Checkbutton(fix_tab, text="Fill the gap with AI", variable=
+                        self.ai_v, style="Side.TCheckbutton", command=
+                        self._on_ai).pack(anchor="w", padx=(18, 0),
+                                          pady=(2, 0))
         tool(fix_tab, "Fix red eyes (click each eye)", "redeye",
              pady=(2, 8))
         button(fix_tab, "Undo last repair", self.undo_repair).pack(fill="x")
@@ -1219,6 +1227,16 @@ class ScannerApp:
         c.create_oval(e.x - r, e.y - r, e.x + r, e.y + r, outline="#ffffff",
                       width=1, tags="brush_ring")
 
+    def _warm_ai(self):
+        """The brush was switched on with the AI fill ticked: start loading
+        the model now, so it is there when the first stroke is done."""
+        if self.ai_v.get():
+            try:
+                import repair
+                repair.warm_up()
+            except ImportError:
+                pass
+
     def _on_tool(self):
         name = self.tool_v.get()
         if name:
@@ -1239,6 +1257,8 @@ class ScannerApp:
                           "around the click it looks.",
                 "picker": "Click something that should be white or gray.",
             }[name])
+            if name == "brush":
+                self._warm_ai()
         if self.view == "page":
             self.canvas.configure(cursor="crosshair" if name else "arrow")
         self._brush_ring()
@@ -1305,6 +1325,57 @@ class ScannerApp:
                       capstyle="round", stipple="gray50", tags="brush_paint")
         self._brush_ring(e)
 
+    def _on_ai(self):
+        """The AI fill was ticked: it needs its model, an 88 MB download."""
+        if not self.ai_v.get():
+            self.cfg["ai_fill"] = False
+            return
+        try:
+            import repair
+            ready, missing = repair.ai_ready(), repair.cv2 is None
+        except ImportError:
+            ready, missing = False, True
+        if ready:
+            self.cfg["ai_fill"] = True
+            repair.warm_up()
+            return
+        self.ai_v.set(False)
+        if missing:
+            messagebox.showerror(
+                "AI fill", "The AI fill needs the OpenCV package.\n\nRun "
+                "setup.bat, or: pip install opencv-python-headless")
+            return
+        if self.busy or not messagebox.askyesno(
+                "AI fill", "The AI fill needs its model: a file of 88 MB, "
+                "downloaded once from OpenCV's page on huggingface.co and "
+                f"kept in\n{repair.MODEL_DIR}\n\nIt is the LaMa "
+                "inpainting model. It runs on this PC; your scans are not "
+                "sent anywhere.\n\nDownload it now?"):
+            return
+        cancel = threading.Event()
+
+        def job(progress):
+            try:
+                return repair.download_model(progress, cancel)
+            except Exception as e:
+                return e
+
+        def done(result):
+            self.stop_btn.configure(state="disabled", command=self.stop_scan)
+            if isinstance(result, Exception):
+                self.status.set("The AI model was not downloaded.")
+                messagebox.showerror("AI fill", str(result))
+                return
+            self.ai_v.set(True)
+            self.cfg["ai_fill"] = True
+            repair.warm_up()
+            self.status.set("The AI fill is ready: paint over what to "
+                            "remove.")
+        self._work("Downloading the AI model (88 MB)...", job, done,
+                   failed="The download failed")
+        if self.busy:                      # Stop ends the download
+            self.stop_btn.configure(state="normal", command=cancel.set)
+
     def _brush_apply(self):
         stroke, self._stroke = self._stroke, None
         page = self._page()
@@ -1329,10 +1400,11 @@ class ScannerApp:
             page.img = page.img.convert("L" if page.img.mode == "1" else "RGB")
         img, width = page.img, self._brush_px()
         self.canvas.configure(cursor="watch")
+        ai = bool(self.ai_v.get()) and repair.ai_ready()
 
         def job(progress):
             try:
-                return repair.remove_object(img, path, width, progress)
+                return repair.remove_object(img, path, width, progress, ai=ai)
             except Exception as e:         # shown by done(), which tidies up
                 cs._log(f"object removal failed: {e!r}")
                 return e
@@ -1357,7 +1429,9 @@ class ScannerApp:
             self._page_changed(page, pixels=True)
             self.status.set("Removed. Not right? Press \"Undo last repair\" "
                             "and paint it again, a little wider.")
-        self._work("Removing it and filling the gap...", job, done,
+        self._work("Loading the AI model (half a minute, once per start)..."
+                   if ai and not repair.ai_loaded() else
+                   "Removing it and filling the gap...", job, done,
                    failed="Removing the object failed")
 
     def _on_hover(self, e):

@@ -27,15 +27,14 @@ from PIL import (Image, ImageChops, ImageDraw, ImageEnhance, ImageFilter,
 
 import scanner_models
 import winusb_setup
+from app_paths import (APP_DIR, ASSETS, HOME_DIR, LOG_DIR,  # noqa: F401
+                       MODEL_DIR, SANE_ROOT)
 
-APP_DIR = Path(__file__).resolve().parent
-SANE_ROOT = APP_DIR / "sane"
 SCANIMAGE = SANE_ROOT / "bin" / "scanimage.exe"
-LOG_DIR = APP_DIR / "Log"            # app log, driver logs and driver dumps
 DEBUG = bool(os.environ.get("CANOSCAN_DEBUG"))   # or pass --debug
 
-CAPS_FILE = SANE_ROOT / "home" / "caps.json"   # what each driver reported
-TIMES_FILE = SANE_ROOT / "home" / "timings.json"   # how long scans took
+CAPS_FILE = HOME_DIR / "caps.json"   # what each driver reported
+TIMES_FILE = HOME_DIR / "timings.json"   # how long scans took
 KILL = SANE_ROOT / "bin" / "kill.exe"          # Cygwin kill: sends SIGINT
 
 BED_W, BED_H = 215.0, 297.0          # LiDE 20 glass, mm; the default size
@@ -141,9 +140,8 @@ def _env():
     env["PATH"] = str(SANE_ROOT / "bin") + os.pathsep + env.get("PATH", "")
     env["SANE_CONFIG_DIR"] = cygpath(SANE_ROOT / "etc" / "sane.d")
     # plustek keeps its calibration cache in $HOME/.sane; keep it in the app
-    home = SANE_ROOT / "home"
-    home.mkdir(exist_ok=True)
-    env["HOME"] = cygpath(home)
+    HOME_DIR.mkdir(parents=True, exist_ok=True)
+    env["HOME"] = cygpath(HOME_DIR)
     # the bundled Cygwin sees sane/ as "/": canon_lide70 spools scans in /tmp
     (SANE_ROOT / "tmp").mkdir(exist_ok=True)
     return env
@@ -152,7 +150,7 @@ def _env():
 def _log(text):
     """Append a timestamped line to Log/canoscan.log."""
     try:
-        LOG_DIR.mkdir(exist_ok=True)
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
         with open(LOG_DIR / "canoscan.log", "a", encoding="utf-8") as f:
             f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')}  {text}\n")
     except OSError:
@@ -192,7 +190,7 @@ def read_caps(model) -> bool:
     Returns False, leaving the defaults, if the driver's answer is unclear."""
     if not driver_installed():
         return False
-    LOG_DIR.mkdir(exist_ok=True)
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
     _wait_home()               # the scanner is busy until then
     r = subprocess.run([str(SCANIMAGE), "-d", model.backend, "-A"], env=_env(),
                        capture_output=True, text=True, cwd=str(LOG_DIR),
@@ -662,7 +660,7 @@ def scan(mode="Color", dpi=300, area=None, progress=None,
            "--mode", sane_mode, "--resolution", str(dpi),
            "-l", f"{l:.1f}", "-t", f"{t:.1f}", "-x", f"{w:.1f}", "-y", f"{h:.1f}"]
     env = _env()
-    LOG_DIR.mkdir(exist_ok=True)
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
     # Level 1 = errors only. They are the only sign of a scan that lost the
     # scanner half-way: the driver then pads the image with black and
     # scanimage still exits with 0.
@@ -1211,6 +1209,43 @@ def run_gui(demo=False):
 
 # ---------------------------------------------------------------- CLI ----
 
+def about() -> str:
+    """What this copy of the app is made of, and whether each part works."""
+    import app_paths
+    lines = [f"CanoScan, {'packaged (CanoScan.exe)' if app_paths.FROZEN else 'run from source'}",
+             f"  program files: {app_paths.BUNDLE}",
+             f"  settings, logs, AI model: {app_paths.DATA_DIR}",
+             f"  Python {sys.version.split()[0]}, Pillow {Image.__version__}"]
+    try:
+        import numpy
+        lines.append(f"  numpy {numpy.__version__}")
+    except ImportError:
+        lines.append("  numpy: missing (no stitching, no repairs)")
+    try:
+        import cv2
+        lines.append(f"  OpenCV {cv2.__version__}")
+    except ImportError:
+        cv2 = None
+        lines.append("  OpenCV: missing (no object removal, no punch holes)")
+    lines.append("  scanner driver (scanimage): "
+                 + ("found" if driver_installed() else f"missing, {SCANIMAGE}"))
+    if cv2 is not None:
+        import repair
+        if not repair.ai_ready():
+            lines.append("  AI model: not downloaded (tick \"Fill the gap with "
+                         "AI\" on the Repair tab)")
+        else:
+            try:
+                t0 = time.time()
+                box, patch = repair.remove_object(
+                    demo_scan(dpi=75), [(300, 200), (330, 220)], 30, ai=True)
+                lines.append(f"  AI model: works (loaded and tried in "
+                             f"{time.time() - t0:.0f} s)")
+            except Exception as e:
+                lines.append(f"  AI model: FAILED, {e}")
+    return "\n".join(lines)
+
+
 def main():
     ap = argparse.ArgumentParser(description="Scan with a CanoScan LiDE.")
     ap.add_argument("--out", help="output file (.png or .pdf); omit for GUI")
@@ -1245,11 +1280,17 @@ def main():
                     help="remove dust specks and scratches (strength, "
                          "50 if not given)")
     ap.add_argument("--list", action="store_true", help="list scanners")
+    ap.add_argument("--about", action="store_true",
+                    help="show what this copy of the app is made of and "
+                         "whether each part works")
     ap.add_argument("--demo", action="store_true",
                     help="use a simulated scanner")
     ap.add_argument("--debug", action="store_true",
                     help="write a full driver trace per scan into Log/")
     a = ap.parse_args()
+    if a.about:
+        print(about())
+        return
     if a.debug:
         global DEBUG
         DEBUG = True

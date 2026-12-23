@@ -19,3 +19,7 @@ _build/cygwin/home/*
 !_build/cygwin/home/build/
 _build/cygwin/home/build/*
 !_build/cygwin/home/build/build.sh
+
+# The packaged app (build_exe.bat) and the AI model (downloaded on request)
+dist/
+models/
