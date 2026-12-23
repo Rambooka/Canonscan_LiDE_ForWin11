@@ -446,7 +446,12 @@ Tkinter ships with Python.
   PDF is saved the old way and the status line says so. Checked: the file
   opens and renders in Windows' own PDF engine and the text layer is in
   the page; not yet tried in Acrobat or a browser by a person.
-- **One click menu** (profiles). A profile is a dict: scan settings
+- **One click tab and menu** (profiles). `_fill_oneclick()` fills both from
+  the same list; on the tab each profile is a button with a note under it
+  (`note` in the built-in ones, `_profile_note()` words it for your own),
+  and the list scrolls once it is longer than the tab. Five tabs only fit
+  across the side panel with the tab padding at 4 px: a longer tab name or
+  a sixth tab needs a wider panel. A profile is a dict: scan settings
   (`mode`, `dpi`, `area`: "full" / "a4" / "selection" / four numbers),
   `split`, `straighten`, `clean` (whiten paper), `restore` (colour fix)
   and what happens `then`: "save" (into `folder` or the quick-save folder,

@@ -18,7 +18,8 @@ and N1220U) use the same drivers and are in the scanner list, untried.
   a Stop button
 - Several pages into one PDF, or PNG / JPEG / TIFF. PDFs are searchable:
   the text on the page can be found, selected and copied
-- One-click profiles: every photo on the glass to its own JPEG, a document
+- One-click profiles, each a button with a short note on the **One click**
+  tab (and in the One click menu): every photo on the glass to its own JPEG, a document
   to a searchable PDF, a photocopy (scan and print), scan to the clipboard,
   and your own; files are named automatically
 - Zoom in to the pixels, drag to move around, hold Compare to see the scan

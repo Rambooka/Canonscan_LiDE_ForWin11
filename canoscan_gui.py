@@ -58,17 +58,29 @@ SETTINGS_FILE = cs.HOME_DIR / "settings.json"
 BUILTIN_PROFILES = (
     {"name": "Photos on the glass \u2192 one JPEG each", "mode": "Color",
      "dpi": 300, "area": "full", "split": True, "straighten": True,
-     "then": "save", "format": "jpg"},
+     "then": "save", "format": "jpg",
+     "note": "Whole glass, colour, 300 dpi. Each photo is cut out, "
+             "straightened and saved as a JPEG."},
     {"name": "Document \u2192 searchable PDF", "mode": "Gray", "dpi": 300,
-     "area": "a4", "clean": True, "then": "save", "format": "pdf"},
+     "area": "a4", "clean": True, "then": "save", "format": "pdf",
+     "note": "A4, gray, 300 dpi, paper whitened. Saved as a PDF with text "
+             "you can search and copy."},
     {"name": "Photocopy (scan and print)", "mode": "Gray", "dpi": 200,
-     "area": "a4", "clean": True, "then": "print"},
+     "area": "a4", "clean": True, "then": "print",
+     "note": "A4, gray, 200 dpi, paper whitened, then straight to your "
+             "printer."},
     {"name": "Scan to clipboard", "mode": "Color", "dpi": 200,
-     "area": "selection", "then": "clipboard"},
+     "area": "selection", "then": "clipboard",
+     "note": "The area drawn on the glass, colour, 200 dpi. Paste it "
+             "anywhere with Ctrl+V."},
     {"name": "Book \u2192 two pages per scan", "mode": "Gray", "dpi": 300,
-     "area": "full", "book": True, "straighten": True, "then": "pages"},
+     "area": "full", "book": True, "straighten": True, "then": "pages",
+     "note": "Whole glass, gray, 300 dpi. An open book is cut at the "
+             "binding into two upright pages."},
     {"name": "ID card \u2192 both sides on one page", "kind": "idcard",
-     "mode": "Color", "dpi": 300},
+     "mode": "Color", "dpi": 300,
+     "note": "Colour, 300 dpi. Scans one side, asks you to turn the card "
+             "over, puts both on one page."},
 )
 ID_STRIP_MM = 130    # an ID card is scanned in this much of the glass's top
 THEN = {"pages": "Only add the pages", "save": "Save automatically",
@@ -292,8 +304,6 @@ class ScannerApp:
         bar = tk.Menu(self.root)
         self.searchable_v = tk.BooleanVar(
             value=self.cfg.get("searchable", True))
-        self.skip_blank_v = tk.BooleanVar(
-            value=self.cfg.get("skip_blank", False))
 
         def keep(key, var):
             return lambda: self.cfg.__setitem__(key, bool(var.get()))
@@ -363,7 +373,99 @@ class ScannerApp:
     def _profiles(self):
         return list(BUILTIN_PROFILES) + list(self.cfg.get("profiles", []))
 
+    def _profile_note(self, prof):
+        """A line or two on what a one-click profile does."""
+        if prof.get("note"):
+            return prof["note"]
+        area = prof.get("area", "selection")
+        where = {"full": "Whole glass", "a4": "A4",
+                 "selection": "The area drawn on the glass"}.get(area) \
+            if isinstance(area, str) else f"{area[2]:g} x {area[3]:g} mm"
+        said = [where or "The area drawn on the glass",
+                {"Color": "colour", "Gray": "gray"}.get(
+                    prof.get("mode", "Color"), "black & white"),
+                f"{prof.get('dpi', 300)} dpi"]
+        for key, text in (("book", "cut at a book's binding"),
+                          ("split", "split into items"),
+                          ("straighten", "straightened"),
+                          ("restore", "colours fixed"),
+                          ("clean", "paper whitened")):
+            if prof.get(key):
+                said.append(text)
+        then = prof.get("then", "pages")
+        end = {"save": f"saved as {str(prof.get('format', 'pdf')).upper()}",
+               "print": "printed", "clipboard": "copied to the clipboard",
+               "pages": "added as pages"}.get(then, "added as pages")
+        return ", ".join(said) + f". Then {end}."
+
+    def _fill_quick_tab(self):
+        """The One click tab: a button and a note for every profile; your
+        own profiles also get a Delete button."""
+        for w in self.quick_list.winfo_children():
+            w.destroy()
+        self._lockable = [b for b in self._lockable
+                          if b not in self._quick_btns]
+        self._quick_btns, self._quick_notes = [], []
+        mine = self.cfg.get("profiles", [])
+        state = "disabled" if self.busy else "normal"
+
+        def wheel(e):
+            if self._quick_scrolls:
+                self.quick_canvas.yview_scroll(-1 if e.delta > 0 else 1,
+                                               "units")
+            return "break"
+        self.quick_canvas.bind("<MouseWheel>", wheel)
+        self.quick_list.bind("<MouseWheel>", wheel)
+        for n, prof in enumerate(self._profiles()):
+            row = ttk.Frame(self.quick_list, style="Side.TFrame")
+            row.pack(fill="x", pady=(0 if n == 0 else 6, 0))
+            made = [ttk.Button(row, text=prof["name"], style="Quick.TButton",
+                               state=state,
+                               command=lambda p=prof: self.run_profile(p))]
+            made[0].pack(side="left", fill="x", expand=True)
+            if any(prof is p for p in mine):
+                made.append(ttk.Button(
+                    row, text="Delete", style="Small.TButton", state=state,
+                    command=lambda p=prof: self.delete_profile(p)))
+                made[1].pack(side="left", padx=(5, 0), fill="y")
+            note = ttk.Label(self.quick_list, text=self._profile_note(prof),
+                             style="Muted.TLabel", justify="left")
+            note.pack(anchor="w", pady=(2, 0))
+            self._quick_notes.append(note)
+            self._quick_btns += made
+            for w in (row, note, *made):
+                w.bind("<MouseWheel>", wheel)
+        self._lockable += self._quick_btns
+        self.quick_canvas.yview_moveto(0)
+        self._quick_layout()
+
+    def _quick_layout(self, _=None):
+        """Fit the list to the tab: wrap the notes to its width, and show
+        the scroll bar only when the list is longer than the tab."""
+        c = self.quick_canvas
+        wide, have = c.winfo_width(), c.winfo_height()
+        if wide < 20:
+            return                         # not laid out yet
+        for note in self._quick_notes:
+            if int(str(note.cget("wraplength")) or 0) != wide - 4:
+                note.configure(wraplength=wide - 4)
+        need = self.quick_list.winfo_reqheight()
+        # a little slack either way, so the bar does not flicker on and off
+        scroll = need > have + 2 if not self._quick_scrolls \
+            else need > have - 30
+        if scroll != self._quick_scrolls:
+            self._quick_scrolls = scroll
+            if scroll:
+                self.quick_bar.pack(side="right", fill="y", padx=(4, 0),
+                                    before=c)
+            else:
+                self.quick_bar.pack_forget()
+                c.yview_moveto(0)
+        c.itemconfigure(self._quick_win, width=wide)
+        c.configure(scrollregion=(0, 0, wide, max(need, have)))
+
     def _fill_oneclick(self):
+        self._fill_quick_tab()
         m = self.oneclick_menu
         m.delete(0, "end")
         for prof in self._profiles():
@@ -472,8 +574,10 @@ class ScannerApp:
         flat = dict(bordercolor=CARD, lightcolor=CARD, darkcolor=CARD)
         st.configure("TNotebook", background=CARD, borderwidth=0,
                      tabmargins=(0, 0, 0, 0), **flat)
+        st.configure("Quick.TButton", padding=(8, 4))
+        # five tabs have to fit across the side panel
         st.configure("TNotebook.Tab", background="#eef0f3", foreground=MUTED,
-                     padding=(11, 6), borderwidth=0,
+                     padding=(4, 6), borderwidth=0,
                      font=("Segoe UI Semibold", 10), **flat)
         st.map("TNotebook.Tab", foreground=[("selected", "white")],
                background=[("selected", ACCENT)], **{k: [("selected", ACCENT)]
@@ -567,6 +671,8 @@ class ScannerApp:
         clean_tab = frame(nb, padding=(0, 4, 0, 0))
         nb.add(fix_tab, text="Repair")
         nb.add(clean_tab, text="Clean")
+        quick_tab = frame(nb, padding=(0, 4, 0, 0))
+        nb.add(quick_tab, text="One click")
 
         # ---- Scan tab ----
         head(scan_tab, "Document type", top=6)
@@ -771,6 +877,38 @@ class ScannerApp:
             fill="x")
         frame(clean_tab, height=14).pack()
         button(clean_tab, "Undo last repair", self.undo_repair).pack(fill="x")
+
+        # ---- One click tab: every profile as a button with a note ----
+        foot = frame(quick_tab)
+        foot.pack(side="bottom", fill="x")
+        button(foot, "Save current settings as a profile...",
+               self.profile_dialog).pack(fill="x", pady=(8, 5))
+        row = frame(foot)
+        row.pack(fill="x")
+        self.skip_blank_v = tk.BooleanVar(
+            value=self.cfg.get("skip_blank", False))
+        ttk.Checkbutton(row, text="Skip blank pages",
+                        variable=self.skip_blank_v, style="Side.TCheckbutton",
+                        command=lambda: self.cfg.__setitem__(
+                            "skip_blank", bool(self.skip_blank_v.get()))
+                        ).pack(side="left")
+        button(row, "Save folder...", self.choose_quick_dir,
+               "Small.TButton").pack(side="right")
+        holder = frame(quick_tab)      # the list scrolls when it grows long
+        holder.pack(fill="both", expand=True, pady=(6, 0))
+        self.quick_canvas = tk.Canvas(holder, bg=CARD, highlightthickness=0,
+                                      bd=0, width=10, height=10)
+        self.quick_bar = ttk.Scrollbar(holder, orient="vertical",
+                                       command=self.quick_canvas.yview)
+        self.quick_canvas.configure(yscrollcommand=self.quick_bar.set)
+        self.quick_canvas.pack(side="left", fill="both", expand=True)
+        self.quick_list = frame(self.quick_canvas)
+        self._quick_win = self.quick_canvas.create_window(
+            0, 0, anchor="nw", window=self.quick_list)
+        self._quick_btns, self._quick_notes = [], []
+        self._quick_scrolls = False
+        self.quick_canvas.bind("<Configure>", self._quick_layout)
+        self.quick_list.bind("<Configure>", self._quick_layout)
 
         # ---- right side: view switch, canvas, page strip, status line ----
         bottom = ttk.Frame(main, padding=(12, 6, 12, 8))
@@ -2609,8 +2747,8 @@ class ScannerApp:
                 if p["name"] != prof["name"]]
         self.cfg["profiles"] = mine + [prof]
         self._fill_oneclick()
-        self.status.set(f"Profile \"{prof['name']}\" is now in the One click "
-                        "menu.")
+        self.status.set(f"Profile \"{prof['name']}\" is now on the One click "
+                        "tab and in the menu.")
         if not self.demo:
             self._save_settings()
 
