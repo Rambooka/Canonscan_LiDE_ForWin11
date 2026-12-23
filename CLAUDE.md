@@ -191,6 +191,23 @@ Tkinter ships with Python.
   most uniform edge of the image.
 - **Use `--demo` to test GUI changes.** `demo_scan()` has the same signature
   as `scan()` and needs no scanner or driver.
+- **Straighten** (`deskew_angle`, up to 45 degrees). A small tilt (up to
+  `SMALL_TILT`, 8 degrees) is read from the lines in the picture itself:
+  text lines, the item's edges. A larger one, a photo laid down askew, is
+  read from the item's outline against the empty glass only (the edges of
+  `_content_mask`), because what is inside a photo has lines at any angle.
+  A small tilt goes to the Angle slider and the page keeps its size
+  (Reset undoes it). A large one turns the picture itself and lets it
+  grow, so no corner of the item is lost (`rotate_fine(..., expand=True)`;
+  Undo takes it back), and **Crop to item** then trims the border.
+  `straighten()` does the same for "Straighten automatically" and
+  `--straighten`.
+- **What counts as empty glass** (`_bg_model`) spans every edge of the
+  scan that is plain. The LiDE 70's glass scans white at the top and
+  pink towards the bottom; with one colour only, half the glass counted
+  as part of the item, and Straighten, Crop to item and Auto-select went
+  wrong on it. Tested on made-up scans with such a tint, not yet on a
+  real one.
 - **Preview is a full-bed 75 dpi scan in the chosen scan type**
   (`start_preview`): colour for Color, gray for Gray and Black & white.
   Black & white is cut from the gray preview at the level a scan uses

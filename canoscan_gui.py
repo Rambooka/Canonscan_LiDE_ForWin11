@@ -1847,7 +1847,7 @@ class ScannerApp:
             if split:
                 items = cs.split_items(img, straighten)
             elif straighten:
-                items = [cs.rotate_fine(img, cs.deskew_angle(img))]
+                items = [cs.straighten(img)[0]]
             else:
                 items = [img]
             blank = 0
@@ -2304,6 +2304,19 @@ class ScannerApp:
         page = self._need_page()
         if page:
             angle = cs.deskew_angle(page.img)
+            if abs(angle) > cs.SMALL_TILT:
+                # an item laid down askew: turn the picture itself and let
+                # it grow, so that no corner of the item is lost. The Angle
+                # slider stays free for a finer touch; Undo takes it back.
+                page.remember("image", page.img, page.adj["angle"])
+                page.img = cs.rotate_fine(page.img, angle, expand=True)
+                page.adj["angle"] = 0.0
+                self._load_adjust(page)
+                self._page_changed(page, pixels=True)
+                self.status.set(
+                    f"Straightened by {_fmt(angle)}\u00b0. \"Crop to item\" "
+                    "trims the empty border; Ctrl+Z undoes it.")
+                return
             page.adj["angle"] = angle
             self._load_adjust(page)
             self._page_changed(page)

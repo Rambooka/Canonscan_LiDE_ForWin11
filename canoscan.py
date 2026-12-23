@@ -961,6 +961,10 @@ ADJ_DEFAULT = {"brightness": 0, "contrast": 0, "saturation": 0, "sharpen": 0,
                "threshold": BW_THRESHOLD}
 
 
+PLAIN_EDGE = 90      # an edge strip is empty glass if its three channels
+#                      together vary by no more than this (5th to 95th centile)
+
+
 def _bg_model(im):
     """Per-channel (low, high, typical) values of the empty glass in RGB `im`.
 
@@ -968,10 +972,15 @@ def _bg_model(im):
     in a dark room, and as gray bands with the lid open in a lit room. So do
     not assume a colour: take it from whichever edge of the image is the most
     uniform, since an item rarely covers all four edges.
+
+    The glass is not always one colour: the LiDE 70 gives white at the top
+    and a pink tint towards the bottom. So the low and high values span all
+    the edges that are plain (free of the item), and whatever lies between
+    them counts as glass.
     """
     w, h = im.size
     bw, bh = max(2, round(w * 0.05)), max(2, round(h * 0.05))
-    best = None
+    best, plain = None, []
     for box in ((0, h - bh, w, h), (w - bw, 0, w, h),
                 (0, 0, w, bh), (0, 0, bw, h)):
         model, spread = [], 0
@@ -991,7 +1000,12 @@ def _bg_model(im):
             spread += hi - lo
         if best is None or spread < best[0]:
             best = (spread, model)
-    return best[1]
+        if spread <= PLAIN_EDGE:
+            plain.append(model)
+    if len(plain) < 2:
+        return best[1]
+    return [(min(m[c][0] for m in plain), max(m[c][1] for m in plain),
+             best[1][c][2]) for c in range(3)]
 
 
 def _content_mask(img, max_side=240):
@@ -1097,13 +1111,12 @@ def find_items(img, min_frac=0.004):
     return keep
 
 
-def deskew_angle(img, limit=8.0):
-    """Angle in degrees that makes the item's edges or text lines level."""
-    g = img.convert("L")
-    g.thumbnail((420, 420))
-    e = g.filter(ImageFilter.FIND_EDGES)
-    e = e.crop((3, 3, e.width - 3, e.height - 3))
+SMALL_TILT = 8.0     # up to here the picture's own lines give the angle
 
+
+def _levelness(e):
+    """score(angle) for an edge picture: high when, turned by that angle,
+    its lines run along the rows and columns."""
     def score(angle):
         r = e.rotate(angle, resample=Image.BILINEAR) if angle else e
         total = 0.0
@@ -1111,31 +1124,76 @@ def deskew_angle(img, limit=8.0):
             prof = list(r.resize(size, Image.BOX).tobytes())   # mode L
             total += sum((a - b) ** 2 for a, b in zip(prof, prof[1:]))
         return total
+    return score
+
+
+def deskew_angle(img, limit=45.0):
+    """Angle in degrees that makes the item's edges or text lines level
+    (img.rotate(angle) is then straight); 0 when it already is.
+
+    A small tilt is read from the lines in the picture itself (text lines,
+    the item's edges). A large one, such as a photo laid down askew, is
+    read from the item's outline against the empty glass only: what is
+    inside a photo has lines at any angle and would mislead."""
+    g = img.convert("L")
+    g.thumbnail((420, 420))
+    e = g.filter(ImageFilter.FIND_EDGES)
+    e = e.crop((3, 3, e.width - 3, e.height - 3))
+    score = _levelness(e)
+
+    def finest(centre, reach, best, best_s):
+        for i in range(-reach, reach + 1):
+            a = round(centre + i / 10, 1)
+            sc = score(a)
+            if sc > best_s:
+                best, best_s = a, sc
+        return best, best_s
+
+    if limit > SMALL_TILT:                 # the outline of the item
+        mask = _content_mask(img, 420)
+        share = mask.histogram()[255] / (mask.width * mask.height)
+        if 0.03 < share < 0.9:
+            me = mask.filter(ImageFilter.FIND_EDGES)
+            outline = _levelness(me.crop((3, 3, me.width - 3, me.height - 3)))
+            flat = outline(0)
+            top, top_s = 0, flat
+            for a in range(-int(limit), int(limit) + 1):
+                sc = outline(a) if a else flat
+                if sc > top_s:
+                    top, top_s = a, sc
+            if abs(top) > SMALL_TILT and top_s >= flat * 1.3:
+                return finest(top, 15, float(top), score(top))[0]
 
     base = score(0)
     best, best_s = 0.0, base
-    steps = int(limit)
+    steps = int(min(limit, SMALL_TILT))
     for a in [i for i in range(-steps, steps + 1) if i]:
         sc = score(a)
         if sc > best_s:
             best, best_s = float(a), sc
-    centre = best
-    for i in range(-9, 10):
-        a = round(centre + i / 10, 1)
-        sc = score(a)
-        if sc > best_s:
-            best, best_s = a, sc
+    best, best_s = finest(best, 9, best, best_s)
     if best_s < base * 1.08:              # not clearly better: leave alone
         return 0.0
     return best
 
 
-def rotate_fine(img, angle):
+def rotate_fine(img, angle, expand=False):
+    """Turn a picture by a few degrees. The picture keeps its size and
+    loses its corners, unless `expand`: then it grows to keep everything."""
     if not angle:
         return img
     if img.mode not in ("L", "RGB"):
         img = img.convert("L" if img.mode == "1" else "RGB")
-    return img.rotate(angle, resample=Image.BICUBIC, fillcolor=_background(img))
+    return img.rotate(angle, resample=Image.BICUBIC, expand=expand,
+                      fillcolor=_background(img))
+
+
+def straighten(img):
+    """The picture made level: (picture, angle it was turned by). A small
+    tilt keeps the page size; a large one (an item laid down askew) keeps
+    the whole item instead and the picture grows."""
+    angle = deskew_angle(img)
+    return rotate_fine(img, angle, expand=abs(angle) > SMALL_TILT), angle
 
 
 def crop_to_content(img):
@@ -1161,7 +1219,7 @@ def split_items(img, straighten=True):
         if straighten:
             angle = deskew_angle(item)
             if angle:
-                item = crop_to_content(rotate_fine(item, angle))
+                item = crop_to_content(rotate_fine(item, angle, expand=True))
         out.append(item)
     return out or [img]
 
@@ -1337,7 +1395,7 @@ def main():
             items = split_items(img, a.straighten)
         else:
             if a.straighten:
-                img = rotate_fine(img, deskew_angle(img))
+                img = straighten(img)[0]
             items = [crop_to_content(img) if a.autocrop else img]
         pages.extend((item, a.dpi) for item in items)
     if a.stitch:
