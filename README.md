@@ -29,6 +29,10 @@ and N1220U) use the same drivers and are in the scanner list, untried.
 - Pale items on the white lid (photo-booth strips, cards, prints with a
   white border) are found by the faint shadow at the edge of their paper,
   so they come out whole and level, not cut down to their dark parts
+- Photo strip (the Photo strip box on the Scan tab, or Tools > Cut page
+  into its pictures): one print with several pictures on it, such as a
+  photo-booth strip or a sheet of passport photos, is cut into one page per
+  picture, at the bare paper between them
 - Stitch several overlapping scans of a poster or large photo into one
   picture
 - Book mode (the Book box on the Scan tab, or One click > Book): an open

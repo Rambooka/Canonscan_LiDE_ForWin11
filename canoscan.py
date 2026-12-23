@@ -1985,6 +1985,147 @@ def split_items(img, straighten=True, dpi=None):
     return out or [img]
 
 
+FRAME_PX_MM = 8      # the search for frames works at about 200 dpi
+FRAME_GAP = 1.0      # mm of bare paper that parts two frames
+FRAME_MIN = 12.0     # mm: anything narrower is a caption, not a frame
+FRAME_JOIN = 5.0     # mm: a caption this close to a drawing stays with it
+FRAME_BARE = 0.012   # share of a gap that dust and specks may cover
+FRAME_ROOM = 0.5     # mm of paper kept around each frame
+FRAME_TINT = 32      # gray levels the bare paper may vary by (a colour cast)
+FRAME_MAX = 40       # more pieces than this is a page of text, not frames
+
+
+def find_frames(img, dpi=None):
+    """Pixel boxes (x0, y0, x1, y1) of the separate pictures printed on one
+    item, such as the photos on a photo-booth strip or a sheet of passport
+    photos; [] when the item is not made of two or more.
+
+    Frames are parted by bands of bare paper that run right across: the
+    item is cut at its widest band, and each piece again, until a piece
+    has no band left. A narrow piece (a caption) stays with a drawing next
+    to it, and is left out beside a solid picture such as a photo. The
+    item should lie level: see split_items()."""
+    px_mm = (dpi or 300) / 25.4
+    side = max(64, round(max(img.size) * min(1.0, FRAME_PX_MM / px_mm)))
+    im = img.convert("RGB")
+    im.thumbnail((side, side))
+    im = im.filter(ImageFilter.MedianFilter(3))
+    px = im.width / img.width * px_mm            # mask pixels per mm
+    edge = max(1, round(px))                     # the paper's own edge
+    if min(im.size) < 6 * edge:
+        return []
+    # The paper's colour: what most of the item's rim has. The pictures may
+    # reach close to the rim, so the most uniform edge will not do here.
+    w, h = im.size
+    rim = [0] * 768
+    for box in ((0, 0, w, 2 * edge), (0, h - 2 * edge, w, h),
+                (0, 2 * edge, 2 * edge, h - 2 * edge),
+                (w - 2 * edge, 2 * edge, w, h - 2 * edge)):
+        rim = [a + b for a, b in zip(rim, im.crop(box).histogram())]
+    mask = None
+    for c, band in enumerate(im.split()):
+        hist, acc, paper = rim[c * 256:c * 256 + 256], 0, 255
+        for paper, n in enumerate(hist):
+            acc += n
+            if acc * 2 >= sum(hist):
+                break
+        m = band.point(lambda v, p=paper: 0 if abs(v - p) <= FRAME_TINT
+                       else 255)
+        mask = m if mask is None else ImageChops.lighter(mask, m)
+    mask = mask.filter(ImageFilter.MedianFilter(5))          # drop specks
+    clear = Image.new("L", mask.size, 0)
+    clear.paste(mask.crop((edge, edge, mask.width - edge,
+                           mask.height - edge)), (edge, edge))
+    mask = clear
+    gap, small, join = max(2, round(FRAME_GAP * px)), FRAME_MIN * px, \
+        FRAME_JOIN * px
+
+    def runs(part, axis):
+        """Stretches of print along an axis, parted by bare bands."""
+        size = (part.width, 1) if axis == 0 else (1, part.height)
+        prof = part.resize(size, Image.BOX).tobytes()
+        found, start, bare = [], None, 0
+        for i, v in enumerate(prof):
+            if v > 255 * FRAME_BARE:
+                if start is None:
+                    start = i
+                elif bare >= gap:
+                    found.append((start, i - bare))
+                    start = i
+                bare = 0
+            elif start is not None:
+                bare += 1
+        if start is not None:
+            found.append((start, len(prof) - bare))
+        return found
+
+    def trimmed(box):
+        bb = mask.crop(box).getbbox()
+        return bb and (box[0] + bb[0], box[1] + bb[1],
+                       box[0] + bb[2], box[1] + bb[3])
+
+    def solid(box):
+        part = mask.crop(box)
+        return part.histogram()[255] >= SHEET_FULL * part.width * part.height
+
+    def cut(box, depth):
+        box = trimmed(box)
+        if not box:
+            return []
+        if depth > 5:
+            return [box]
+        best = None
+        for axis in (0, 1):
+            r = runs(mask.crop(box), axis)
+            if len(r) > 1:
+                widest = max(b[0] - a[1] for a, b in zip(r, r[1:]))
+                if best is None or widest > best[0]:
+                    best = (widest, axis, r)
+        if best is None:
+            return [box]
+        _, axis, r = best
+
+        def of(a, b):
+            return trimmed((box[0] + a, box[1], box[0] + b, box[3]) if axis == 0
+                           else (box[0], box[1] + a, box[2], box[1] + b))
+        pieces = [[a, b, solid(of(a, b))] for a, b in r]
+        while True:                    # captions join the nearest drawing
+            best = None
+            for i, (a, b, _) in enumerate(pieces):
+                if b - a >= small:
+                    continue
+                for j in (i - 1, i + 1):
+                    if 0 <= j < len(pieces) and not pieces[j][2]:
+                        d = a - pieces[j][1] if j < i else pieces[j][0] - b
+                        if d <= join and (best is None or d < best[0]):
+                            best = (d, min(i, j))
+            if best is None:
+                break
+            i = best[1]
+            pieces[i:i + 2] = [[pieces[i][0], pieces[i + 1][1], False]]
+        pieces = [p for p in pieces if p[1] - p[0] >= small]
+        out = []
+        for a, b, _ in pieces:
+            out += cut(of(a, b), depth + 1)
+        return out
+
+    boxes = cut((0, 0) + mask.size, 0)
+    if not 2 <= len(boxes) <= FRAME_MAX:
+        return []
+    fx, fy = img.width / mask.width, img.height / mask.height
+    room = FRAME_ROOM * px
+    return [(max(0, round((x0 - room) * fx)), max(0, round((y0 - room) * fy)),
+             min(img.width, round((x1 + room) * fx)),
+             min(img.height, round((y1 + room) * fy)))
+            for x0, y0, x1, y1 in boxes]
+
+
+def split_frames(img, dpi=None):
+    """Cut one item into the separate pictures printed on it (see
+    find_frames); [img] when it is one picture."""
+    return [img.crop(box) for box in find_frames(img, dpi)] or [img]
+
+
 def apply_adjust(img, adj, bw=False):
     """Apply the per-page adjustments (see ADJ_DEFAULT) to a gray/RGB image."""
     if img.mode not in ("L", "RGB"):
@@ -2085,6 +2226,10 @@ def main():
                     help="save each item found on the glass as its own page")
     ap.add_argument("--straighten", action="store_true",
                     help="level pages that were laid down crooked")
+    ap.add_argument("--frames", action="store_true",
+                    help="each item is a strip or sheet of pictures (a "
+                         "photo-booth strip, passport photos): save each "
+                         "picture as its own page")
     ap.add_argument("--book", action="store_true",
                     help="each scan is an open book: cut it at the binding "
                          "into two pages (use --pages for more spreads)")
@@ -2184,14 +2329,18 @@ def main():
              "native_bw": a.bw_threshold is not None,
              "threshold": 50 if a.bw_threshold is None else a.bw_threshold}
     if (a.split or a.autocrop or a.straighten or a.stitch or a.book
-            or a.id_card) and mode == "Lineart":
-        ap.error("--split, --autocrop, --straighten, --stitch, --book and "
-                 "--id-card need --mode color or gray")
-    if a.book and (a.split or a.stitch or a.id_card):
-        ap.error("--book does not go with --split, --stitch or --id-card")
-    if a.id_card and (a.split or a.stitch or a.pages > 1 or a.depth == 16):
+            or a.id_card or a.frames) and mode == "Lineart":
+        ap.error("--split, --frames, --autocrop, --straighten, --stitch, "
+                 "--book and --id-card need --mode color or gray")
+    if a.book and (a.split or a.stitch or a.id_card or a.frames):
+        ap.error("--book does not go with --split, --frames, --stitch or "
+                 "--id-card")
+    if a.id_card and (a.split or a.stitch or a.pages > 1 or a.depth == 16
+                      or a.frames):
         ap.error("--id-card is one page of its own: it does not go with "
-                 "--split, --stitch, --pages or --depth 16")
+                 "--split, --frames, --stitch, --pages or --depth 16")
+    if a.frames and a.stitch:
+        ap.error("--frames does not go with --stitch")
     if a.stitch and a.pages < 2:
         ap.error("--stitch needs --pages 2 or more: one scan per part")
     model = DEFAULT_MODEL if a.demo and a.scanner == "auto" \
@@ -2199,7 +2348,7 @@ def main():
     if a.demo:
         model.options = DEMO_OPTIONS
     if a.depth == 16 and (a.split or a.autocrop or a.straighten or a.stitch
-                          or a.negative or a.dust is not None
+                          or a.frames or a.negative or a.dust is not None
                           or a.fix_colour):
         ap.error("--depth 16 saves the scan as it came; it does not go "
                  "with the options that change the picture")
@@ -2264,6 +2413,11 @@ def main():
             if a.straighten:
                 img = straighten(img)[0]
             items = [crop_to_content(img) if a.autocrop else img]
+        if a.frames:
+            whole = len(items)
+            items = [f for i in items for f in split_frames(i, a.dpi)]
+            print(f"pictures: {len(items)}" if len(items) > whole else
+                  "no separate pictures showed: kept whole")
         pages.extend((item, a.dpi) for item in items)
     if a.stitch:
         import stitch

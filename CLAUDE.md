@@ -49,6 +49,7 @@ There is no kernel driver. The stack is:
 | `tests/driver_options_test.py` | The scanner options and the 16-bit / colour-profile files, against `tests/fake_scanimage.py`, a stand-in for `scanimage`; no scanner needed |
 | `tests/book_test.py` | Book mode and ID card mode on drawn spreads and cards; no scanner needed |
 | `tests/split_test.py` | "Split into separate items" on drawn scans, above all pale items on the white lid; no scanner needed |
+| `tests/frames_test.py` | "Photo strip" on drawn strips and sheets: one print cut into the pictures on it; no scanner needed |
 | `docs/images/` | Screenshots used in this file |
 | `assets/` | The app icon (`canoscan.ico`, `canoscan.png`) and `make_icon.py`, which draws it |
 | `README.md`, `sane/README.md` | Short introduction for GitHub; versions, licences and sources of the bundled driver files |
@@ -132,6 +133,7 @@ python canoscan.py --about         # what this copy is made of, and whether each
 python canoscan.py --scanner lide70 --out scan.png   # name the scanner (default: the one plugged in)
 python canoscan.py --out scan.pdf --dpi 300 --mode color --area 0,0,210,297
 python canoscan.py --out photos.png --split --straighten   # one file per item on the glass, levelled
+python canoscan.py --out strip.jpg --split --straighten --frames   # a photo-booth strip: one file per picture on it
 python canoscan.py --out page.pdf --autocrop               # crop to what lies on the glass
 python canoscan.py --out poster.png --pages 4 --stitch     # a large original scanned in 4 overlapping parts
 python canoscan.py --out neg.png --negative                # inverted colours
@@ -336,6 +338,27 @@ Tkinter ships with Python.
     where it is known; without it the long side is taken for 297 mm.
   - Needs OpenCV; without it pale items are found as before.
   - `tests/split_test.py` draws the cases.
+- **Photo strip** (`find_frames()` / `split_frames()` in `canoscan.py`; the
+  **Photo strip** box, Tools > "Cut page into its pictures", `--frames`,
+  `"frames"` in a profile). "Split into separate items" parts pieces of
+  paper; this parts the pictures printed on one piece. It runs on each item
+  after splitting and straightening, so tick those too for a strip that
+  lies askew. How it works: at about 200 dpi, everything that is not the
+  paper's colour is print; a band of bare paper at least 1 mm wide that
+  runs right across parts two pictures; the item is cut at its widest band
+  and each piece again (so a grid of passport photos works). Things to
+  know:
+  - The paper's colour is the median of the item's rim, plus or minus 32
+    levels. Not the most uniform edge, as elsewhere: the pictures may reach
+    close to the rim. The 32 levels take in the LiDE 70's pink cast.
+  - A piece narrower than 12 mm is a caption. It joins a drawing within
+    5 mm (the writing beside a logo) and is left out beside a solid picture
+    (the booth's name next to a photo), so the photos come out clean.
+  - Each picture keeps 0.5 mm of paper around it. Nothing turns a picture
+    upright.
+  - Fewer than two pictures, or more than 40 pieces (a page of text): the
+    item is kept whole and the status line says so.
+  - Pillow only, no OpenCV. `tests/frames_test.py` draws the cases.
 - **Book mode** (`book.py`): `find_binding()` takes, for every column and
   every row of the scan, the brighter part of it (the 85th percentile). On a
   page that is the paper between the lines, however dense the text; in the
