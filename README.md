@@ -27,6 +27,11 @@ and N1220U) use the same drivers and are in the scanner list, untried.
   rotate, brightness / contrast, negative colours
 - Stitch several overlapping scans of a poster or large photo into one
   picture
+- Book mode (the Book box on the Scan tab, or One click > Book): an open
+  book is found by its binding and cut into two pages, turned upright and
+  put in reading order, whichever way the book lies on the glass
+- ID card mode (One click > ID card): scan one side, turn the card over,
+  scan the other, and both sides come out on one page at their true size
 - Repair old photos: fix faded or red-tinted colours, remove dust and
   scratches, paint over an object to remove it (optionally with an AI
   model that runs on your PC), fix red eyes, click something white to

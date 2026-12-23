@@ -1255,8 +1255,13 @@ _icc = {"bytes": None, "name": "", "convert": False}
 
 
 def _srgb_profile():
-    from PIL import ImageCms
-    return ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+    """The sRGB profile as bytes. Made once: it carries the time it was
+    made, so two of them would not be equal."""
+    if "srgb" not in _icc:
+        from PIL import ImageCms
+        _icc["srgb"] = ImageCms.ImageCmsProfile(
+            ImageCms.createProfile("sRGB")).tobytes()
+    return _icc["srgb"]
 
 
 def set_icc(choice="", convert=False):
@@ -1798,6 +1803,13 @@ def main():
                     help="save each item found on the glass as its own page")
     ap.add_argument("--straighten", action="store_true",
                     help="level pages that were laid down crooked")
+    ap.add_argument("--book", action="store_true",
+                    help="each scan is an open book: cut it at the binding "
+                         "into two pages (use --pages for more spreads)")
+    ap.add_argument("--id-card", action="store_true",
+                    help="scan a card's two sides (prompts in between) and "
+                         "put both on one page; the card goes near the top "
+                         "of the glass")
     ap.add_argument("--pages", type=int, default=1,
                     help="number of pages (prompts between pages)")
     ap.add_argument("--stitch", action="store_true",
@@ -1889,10 +1901,15 @@ def main():
              "contrast": a.contrast, "gamma": a.gamma,
              "native_bw": a.bw_threshold is not None,
              "threshold": 50 if a.bw_threshold is None else a.bw_threshold}
-    if (a.split or a.autocrop or a.straighten or a.stitch) \
-            and mode == "Lineart":
-        ap.error("--split, --autocrop, --straighten and --stitch need "
-                 "--mode color or gray")
+    if (a.split or a.autocrop or a.straighten or a.stitch or a.book
+            or a.id_card) and mode == "Lineart":
+        ap.error("--split, --autocrop, --straighten, --stitch, --book and "
+                 "--id-card need --mode color or gray")
+    if a.book and (a.split or a.stitch or a.id_card):
+        ap.error("--book does not go with --split, --stitch or --id-card")
+    if a.id_card and (a.split or a.stitch or a.pages > 1 or a.depth == 16):
+        ap.error("--id-card is one page of its own: it does not go with "
+                 "--split, --stitch, --pages or --depth 16")
     if a.stitch and a.pages < 2:
         ap.error("--stitch needs --pages 2 or more: one scan per part")
     model = DEFAULT_MODEL if a.demo and a.scanner == "auto" \
@@ -1916,7 +1933,22 @@ def main():
         if not a.area:                 # the whole film window, not a paper
             area = (0, 0) + model.bed
     pages = []
-    for n in range(1, a.pages + 1):
+    if a.id_card:
+        import book
+        strip = (0.0, 0.0, model.bed[0], min(130.0, model.bed[1]))
+        sides = []
+        for n in (1, 2):
+            if n == 2:
+                input("Turn the card over, put it back in the same place "
+                      "and press Enter...")
+            img = backend(mode, a.dpi, strip, lambda v: print(
+                f"\rside {n}: {v:5.1f}%", end="", flush=True), model=model,
+                extra=extra)
+            print()
+            sides.append(book.card_item(img))
+        pages.append((book.id_page(sides[0], sides[1], a.dpi,
+                                   (min(210.0, model.bed[0]), 297.0)), a.dpi))
+    for n in range(1, 0 if a.id_card else a.pages + 1):
         if n > 1:
             input(f"Place page {n} on the scanner and press Enter...")
         img = backend(mode, a.dpi, area, lambda v: print(
@@ -1932,7 +1964,19 @@ def main():
                 out = out.with_name(f"{out.stem}_{n}{out.suffix}")
             print("saved", save_deep(img.deep, a.dpi, out))
             continue
-        if a.split:
+        if a.book:
+            import book
+            if a.straighten:
+                img = straighten(img)[0]
+            halves, sideways, found = book.split_book(img)
+            turn = book.upright(halves, sideways)
+            print("binding " + ("found" if found else
+                                "not found: cut in the middle")
+                  + ("" if turn is not None else
+                     "; no text says which way is up"))
+            items = book.arrange(
+                halves, (90 if sideways else 0) if turn is None else turn)
+        elif a.split:
             items = split_items(img, a.straighten)
         else:
             if a.straighten:

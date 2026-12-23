@@ -65,7 +65,12 @@ BUILTIN_PROFILES = (
      "area": "a4", "clean": True, "then": "print"},
     {"name": "Scan to clipboard", "mode": "Color", "dpi": 200,
      "area": "selection", "then": "clipboard"},
+    {"name": "Book \u2192 two pages per scan", "mode": "Gray", "dpi": 300,
+     "area": "full", "book": True, "straighten": True, "then": "pages"},
+    {"name": "ID card \u2192 both sides on one page", "kind": "idcard",
+     "mode": "Color", "dpi": 300},
 )
+ID_STRIP_MM = 130    # an ID card is scanned in this much of the glass's top
 THEN = {"pages": "Only add the pages", "save": "Save automatically",
         "print": "Print (photocopy)", "clipboard": "Copy to the clipboard"}
 TYPING = ("TEntry", "TSpinbox", "TCombobox", "Entry", "Spinbox", "Text")
@@ -208,6 +213,7 @@ class ScannerApp:
         self.preview = None            # full-bed preview as shown (RGB)
         self.preview_raw = None        # the same as it was scanned (RGB or L)
         self._live_bw = False          # show the live picture black & white
+        self._book_turn = {}           # {book lies sideways: last turn read}
         self.sel = list(self.cfg.get("sel", [0.0, 0.0, 210.0, 297.0]))
         self.pages = []                # list of Page
         self.current = None            # selected page index
@@ -342,7 +348,9 @@ class ScannerApp:
                 ("Whiten paper, remove show-through", self.clean_page),
                 ("Remove punch holes", self.punch_page), (None, None),
                 ("Read text", self.read_text),
-                ("Stitch pages into one", self.stitch_pages), (None, None),
+                ("Stitch pages into one", self.stitch_pages),
+                ("Split page at the binding (book)", self.split_book_page),
+                (None, None),
                 ("Scanner options...", self.scanner_options)):
             if label:
                 m.add_command(label=label, command=cmd)
@@ -390,6 +398,7 @@ class ScannerApp:
                         paper=self.preset_v.get(),
                         sel=[round(v, 1) for v in self.sel],
                         split=bool(self.split_v.get()),
+                        book=bool(self.book_v.get()),
                         straighten=bool(self.straighten_v.get()),
                         geometry=self.root.geometry())
         try:
@@ -622,9 +631,20 @@ class ScannerApp:
         self.split_v = tk.BooleanVar(value=self.cfg.get("split", False))
         self.straighten_v = tk.BooleanVar(
             value=self.cfg.get("straighten", False))
-        ttk.Checkbutton(scan_tab, text="Split into separate items",
-                        variable=self.split_v, style="Side.TCheckbutton").pack(
-            anchor="w", pady=(10, 0))
+        self.book_v = tk.BooleanVar(value=self.cfg.get("book", False))
+
+        def one_of(mine, other):       # a scan is split one way or the other
+            return lambda: mine.get() and other.set(False)
+        row = frame(scan_tab)
+        row.pack(fill="x", pady=(10, 0))
+        ttk.Checkbutton(row, text="Split into separate items",
+                        variable=self.split_v, style="Side.TCheckbutton",
+                        command=one_of(self.split_v, self.book_v)).pack(
+            side="left")
+        ttk.Checkbutton(row, text="Book", variable=self.book_v,
+                        style="Side.TCheckbutton",
+                        command=one_of(self.book_v, self.split_v)).pack(
+            side="right")
         ttk.Checkbutton(scan_tab, text="Straighten automatically",
                         variable=self.straighten_v,
                         style="Side.TCheckbutton").pack(anchor="w", pady=(2, 0))
@@ -1862,11 +1882,62 @@ class ScannerApp:
     def start_scan(self):
         self._scan(self.mode_v.get(), int(self.dpi_v.get()),
                    tuple(round(v, 1) for v in self.sel),
-                   self.split_v.get(), self.straighten_v.get())
+                   self.split_v.get(), self.straighten_v.get(),
+                   book=self.book_v.get())
+
+    def _book_pages(self, img, straighten=False):
+        """Cut the scan of an open book into its two pages, upright and in
+        reading order: (pages, a remark for the status line)."""
+        import book
+        if straighten:
+            img = cs.straighten(img)[0]
+        halves, sideways, found = book.split_book(img)
+        turn = book.upright(halves, sideways)      # read from the text
+        if turn is None:           # no text to go by: as the last spread
+            turn = self._book_turn.get(sideways, 90 if sideways else 0)
+            guess = sideways and sideways not in self._book_turn
+        else:
+            self._book_turn[sideways], guess = turn, False
+        note = "" if found else \
+            " No binding showed: cut in the middle."
+        if guess:
+            note += (" The pages lie sideways and have no text that says "
+                     "which way is up: turn them with Rotate if needed.")
+        return book.arrange(halves, turn), note
+
+    def _add_pages(self, items, dpi, bw=False, restore=False, note=""):
+        """Put new pictures at the end of the page list and show the last
+        one; returns the new pages."""
+        new = []
+        for img in items:
+            page = Page(img, dpi, bw)
+            page.adj["restore"] = bool(restore and img.mode == "RGB")
+            self.pages.append(page)
+            new.append(page)
+        if not new:
+            self.status.set("Nothing added." + note)
+            return new
+        self.zoom, self.pan = 1.0, (0.5, 0.5)
+        self.current = len(self.pages) - 1
+        self._load_adjust(self.pages[self.current])
+        self.view = "page"
+        self._mark_view()
+        self._redraw()
+        self._refresh_strip()
+        n = len(new)
+        deep = any(p.deep is not None for p in new)
+        self.status.set(f"Added {n} page{'s' if n != 1 else ''} "
+                        f"({len(self.pages)} in total)." + note + (
+                            " 16-bit data kept: File > Save 16-bit "
+                            "original." if deep else ""))
+        if not self.demo:
+            self._save_settings()
+        return new
 
     def _scan(self, mode_name, dpi, area, split=False, straighten=False,
-              clean=False, restore=False, after=None):
-        """Scan and add the result as pages; after(new pages) runs then."""
+              clean=False, restore=False, after=None, book=False):
+        """Scan and add the result as pages; after(new pages) runs then.
+        book: the scan is an open book, cut at its binding into two pages."""
         mode = cs.MODES[mode_name]
         bw = mode == "Lineart"       # scanned in gray, thresholded per page
         self._live_bw = bw
@@ -1877,7 +1948,7 @@ class ScannerApp:
         # cannot when the drop-out colour has to come from a colour scan)
         native = bw and extra["native_bw"] and cs.can(model, "native_bw") \
             and not (extra["filter"] and not cs.can(model, "filter"))
-        if bw or split:
+        if bw or split or book:
             extra["depth"] = 8     # 16-bit data is kept for whole scans only
 
         def job(progress):
@@ -1889,7 +1960,10 @@ class ScannerApp:
             if img.mode == "1":            # pages are kept in gray
                 img = img.convert("L")
             deep = getattr(img, "deep", None)  # the scan as it came
-            if split:
+            remark = ""
+            if book:
+                items, remark = self._book_pages(img, straighten)
+            elif split:
                 items = cs.split_items(img, straighten)
             elif straighten:
                 items = [cs.straighten(img)[0]]
@@ -1908,43 +1982,99 @@ class ScannerApp:
                     items = [repair.clean_document(i, 50, dpi) for i in items]
             if deep is not None and len(items) == 1:
                 items[0].deep = deep       # also after straightening
-            return items, blank
+            return items, blank, remark
 
         def done(result):
-            items, blank = result
-            new = []
-            for img in items:
-                page = Page(img, dpi, bw)
-                page.adj["restore"] = bool(restore and img.mode == "RGB")
-                self.pages.append(page)
-                new.append(page)
+            items, blank, remark = result
             skipped = (f" Skipped {blank} blank page"
                        f"{'s' if blank != 1 else ''}." if blank else "")
-            if not new:
-                self.status.set("Nothing added." + skipped)
-                return
-            self.zoom, self.pan = 1.0, (0.5, 0.5)
-            self.current = len(self.pages) - 1
-            self._load_adjust(self.pages[self.current])
-            self.view = "page"
-            self._mark_view()
-            self._redraw()
-            self._refresh_strip()
-            n = len(new)
-            deep = any(p.deep is not None for p in new)
-            self.status.set(f"Added {n} page{'s' if n != 1 else ''} "
-                            f"({len(self.pages)} in total)." + skipped + (
-                                " 16-bit data kept: File > Save 16-bit "
-                                "original." if deep else ""))
-            if not self.demo:
-                self._save_settings()
-            if after:
+            new = self._add_pages(items, dpi, bw, restore, skipped + remark)
+            if new and after:
                 after(new)
         self.set_view("glass")             # the scan shows there as it comes
         note = self._extra_note(model)
         self._work(f"Scanning at {dpi} dpi" + (f" ({note})" if note else "")
                    + "...", job, done, timed=True,
                    eta=cs.estimate_time(model, mode, dpi, area))
+
+    def split_book_page(self):
+        """Cut the page that is showing, a scan of an open book, into its
+        two pages."""
+        page = self._need_page()
+        if not page or self.busy:
+            return
+        at = self.current
+        img, straighten = page.img, bool(self.straighten_v.get())
+
+        def job(progress):
+            return self._book_pages(img, straighten)
+
+        def done(result):
+            items, remark = result
+            new = []
+            for item in items:
+                p = Page(item, page.dpi, page.bw)
+                p.adj = dict(page.adj, angle=0.0)
+                new.append(p)
+            self.pages[at:at + 1] = new
+            self.current = at
+            self.view = "page"
+            self._after_page_list_change()
+            self.status.set(f"Page {at + 1} cut at the binding into pages "
+                            f"{at + 1} and {at + 2}." + remark)
+        self._work("Looking for the binding...", job, done,
+                   failed="Could not split the page")
+
+    def scan_id_card(self, mode_name="Color", dpi=300):
+        """Scan one side of a card, ask for it to be turned over, scan the
+        other side, and put both on one page."""
+        if self.busy:
+            return
+        title = "ID card"
+        model = self.model
+        strip = min(float(ID_STRIP_MM), self.bed_h)
+        if not messagebox.askokcancel(
+                title, "Both sides of the card go on one page.\n\n"
+                "Put the card face down near the top of the glass, within "
+                f"the first {strip / 10:.0f} cm, close the lid and press OK."):
+            return
+        mode = cs.MODES.get(mode_name, "Color")
+        bw = mode == "Lineart"
+        dpi = model.nearest_dpi(dpi)
+        area = (0.0, 0.0, self.bed_w, strip)
+        extra = dict(self._extra(model), depth=8, native_bw=False)
+        self._live_bw = bw
+
+        def side(number, then):
+            def job(progress):
+                import book
+                img = self.backend(
+                    "Gray" if bw else mode, dpi, area, progress, model=model,
+                    cancel=self._cancel, extra=extra,
+                    live=lambda pic, part: self._on_live(area, pic, part))
+                return book.card_item(img)
+            self.set_view("glass")
+            self._work(f"Scanning side {number} of the card...", job, then,
+                       timed=True,
+                       eta=cs.estimate_time(model, mode, dpi, area))
+
+        def first(front):
+            if not messagebox.askokcancel(
+                    title, "Side 1 is scanned.\n\nTurn the card over, put "
+                    "it back in the same place, close the lid and press OK."):
+                self.status.set("ID card: stopped after the first side; "
+                                "nothing added.")
+                return
+            side(2, lambda back: both(front, back))
+
+        def both(front, back):
+            import book
+            paper = (min(210.0, model.bed[0]), 297.0)
+            if self._add_pages([book.id_page(front, back, dpi, paper)],
+                               dpi, bw):
+                self.status.set("ID card: both sides are on one page "
+                                f"({len(self.pages)} in total).")
+        side(1, first)
 
     # ---- scanner (driver) options ----
     def _extra(self, model=None):
@@ -2316,6 +2446,10 @@ class ScannerApp:
         """Scan as a profile says and then save, print or copy the result."""
         if self.busy:
             return
+        if prof.get("kind") == "idcard":
+            self.scan_id_card(prof.get("mode", "Color"),
+                              int(prof.get("dpi", 300)))
+            return
         area = prof.get("area", "selection")
         if area == "full":
             area = (0.0, 0.0, self.bed_w, self.bed_h)
@@ -2343,7 +2477,8 @@ class ScannerApp:
                 self.copy_page(new[-1])
         self._scan(mode, dpi, area, bool(prof.get("split")),
                    bool(prof.get("straighten")), bool(prof.get("clean")),
-                   bool(prof.get("restore")), after)
+                   bool(prof.get("restore")), after,
+                   book=bool(prof.get("book")))
 
     def quick_save(self, pages=None, fmt="pdf", folder=None):
         """Save pages (all, if none are given) without asking for a name:
@@ -2403,6 +2538,7 @@ class ScannerApp:
             f"Scans in {self.mode_v.get().lower()} at {self.dpi_v.get()} dpi, "
             f"the area {area[2]:g} x {area[3]:g} mm drawn on the glass"
             + (", split into separate items" if self.split_v.get() else "")
+            + (", cut at the binding of a book" if self.book_v.get() else "")
             + (", straightened" if self.straighten_v.get() else "") + "."
         ), wraplength=380).pack(anchor="w", pady=(0, 10))
         ttk.Label(box, text="Name", style="Side.TLabel").pack(anchor="w")
@@ -2450,6 +2586,7 @@ class ScannerApp:
                 "name": name, "mode": self.mode_v.get(),
                 "dpi": int(self.dpi_v.get()), "area": area,
                 "split": bool(self.split_v.get()),
+                "book": bool(self.book_v.get()),
                 "straighten": bool(self.straighten_v.get()),
                 "restore": bool(fix_v.get()), "clean": bool(clean_v.get()),
                 "then": then_v.get(), "format": fmt_v.get(),

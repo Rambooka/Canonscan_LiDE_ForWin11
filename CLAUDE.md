@@ -34,6 +34,7 @@ There is no kernel driver. The stack is:
 | `models/` | The AI model for removing objects, 88 MB, downloaded on request. Not in git |
 | `repair.py` | Repairs on the **Repair** and **Clean** tabs: colour cast, white point, dust and scratches, removing an object, red eyes, print dots, noise, paper whitening, punch holes, blank-page check (`--fix-colour`, `--dust`) |
 | `stitch.py` | Joins overlapping scans of a large original into one picture (the **Stitch pages into one** button, `--stitch`) |
+| `book.py` | Book mode (finds the binding of an open book and cuts the scan into two pages; the **Book** box, `--book`) and ID card mode (both sides of a card on one page; **One click > ID card**, `--id-card`) |
 | `scanner_models.py` | The list of supported scanners: USB id, name, SANE backend |
 | `scan_extras.py` | Read text (Windows' own OCR), searchable PDFs, copy to the clipboard, new e-mail with the pages attached, open a page in another program |
 | `winusb_setup.py` | Installs Windows' WinUSB driver on the connected scanners (the window's **Install driver** button) |
@@ -45,6 +46,8 @@ There is no kernel driver. The stack is:
 | `Log/usb-investigation/` | Traces kept from the USB dropout hunt (see below) |
 | `Log/selftest/` | Thumbnails written by `tests/scan_all_dpi.py` |
 | `tests/scan_all_dpi.py` | Scans the whole glass at every dpi through `scan()` and prints a summary |
+| `tests/driver_options_test.py` | The scanner options and the 16-bit / colour-profile files, against `tests/fake_scanimage.py`, a stand-in for `scanimage`; no scanner needed |
+| `tests/book_test.py` | Book mode and ID card mode on drawn spreads and cards; no scanner needed |
 | `docs/images/` | Screenshots used in this file |
 | `assets/` | The app icon (`canoscan.ico`, `canoscan.png`) and `make_icon.py`, which draws it |
 | `README.md`, `sane/README.md` | Short introduction for GitHub; versions, licences and sources of the bundled driver files |
@@ -131,6 +134,8 @@ python canoscan.py --out photos.png --split --straighten   # one file per item o
 python canoscan.py --out page.pdf --autocrop               # crop to what lies on the glass
 python canoscan.py --out poster.png --pages 4 --stitch     # a large original scanned in 4 overlapping parts
 python canoscan.py --out neg.png --negative                # inverted colours
+python canoscan.py --out book.pdf --book --pages 10 --mode gray   # an open book: two pages per scan, cut at the binding
+python canoscan.py --out id.pdf --id-card                  # both sides of a card on one page (asks you to turn it over)
 python canoscan.py --out old.png --fix-colour --dust        # restore a faded photo, remove dust and scratches
 python canoscan.py --out deep.tif --depth 16               # the scanner's full depth, saved as it came (48-bit TIFF or PNG)
 python canoscan.py --out form.png --mode gray --filter red # drop-out colour: red ink disappears
@@ -306,6 +311,32 @@ Tkinter ships with Python.
   `canoscan.log` gets an "expected ... from the spool file" line. For those
   drivers the spool file is also the progress: `scanimage`'s own percentage
   only runs while the finished picture is handed over.
+- **Book mode** (`book.py`): `find_binding()` takes, for every column and
+  every row of the scan, the brighter part of it (the 85th percentile). On a
+  page that is the paper between the lines, however dense the text; in the
+  binding the whole column is dark, as a shadow or, on a flat magazine, as
+  a thin line. The deepest valley in the middle 30 to 70 % wins, and the
+  direction an open book is longer in counts 1.5 times. The plain middle
+  value does not work: text columns are dark in more than half their rows.
+  A valley under 7 gray levels is "no binding": the scan is cut in the
+  middle and the status line says so. `trim_dark()` first takes off the
+  dark surround an open lid leaves, only strips that are dark all along.
+- **Which way up the pages are is read from the text.** A book usually lies
+  sideways on an A4 glass, and the two halves then need a quarter turn one
+  way or the other. `upright()` gives one half to Windows' text recognition
+  both ways and takes the one that reads (about a second per spread);
+  `arrange()` turns the halves and puts them in reading order (turned by 90
+  or 180 the second half is the first page). Without text, or without text
+  recognition, the window uses the turn of the last spread, and says so the
+  first time. Right-to-left books: `arrange(..., right_to_left=True)`; the
+  window has no switch for it yet.
+- **ID card mode** (`book.py`, `scan_id_card()` in the window): each side is
+  a scan of the top 130 mm of the glass at 300 dpi, so the card can lie
+  anywhere near the top. `card_item()` levels the whole scan before cutting
+  the card out, not the cut-out: around a tight cut-out there is no glass
+  left, and a plain, pale card is then taken for glass (`split_items()`
+  still has that weakness with plain items). `id_page()` puts the sides on
+  an A4 page at true size, 12 mm apart.
 - **Stitching** (`stitch.py`) places each part on the picture so far in
   three steps: a coarse search over every quarter turn and every degree from
   -5 to +5 using phase correlation on small copies, a finer search over the
