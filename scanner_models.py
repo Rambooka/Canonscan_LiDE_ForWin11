@@ -35,7 +35,12 @@ SCANNERS = [
     ("n1220u",   "2207", "CanoScan N1220U",            "plustek",      ""),
 ]
 
-TESTED = ("lide20", "lide70")
+# A scanner that is not on this PC's USB at all: one shared in the network by
+# AirSane (or any other eSCL / "AirScan" scanner). It needs no driver here and
+# comes first in the window's list. (key, name, what canoscan.py drives it with)
+NETWORK = ("airsane", "Network scanner (AirSane)", "escl")
+
+TESTED = ("airsane", "lide20", "lide70")
 
 
 def hwid(product_id):

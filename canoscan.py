@@ -10,6 +10,7 @@ Demo:  python canoscan.py --demo   (simulated scanner, no hardware needed)
 """
 import argparse
 import ctypes
+import io
 import json
 import math
 import msvcrt
@@ -25,6 +26,7 @@ from pathlib import Path
 from PIL import (Image, ImageChops, ImageDraw, ImageEnhance, ImageFilter,
                  ImageOps)
 
+import escl
 import scanner_models
 import winusb_setup
 from app_paths import (APP_DIR, ASSETS, HOME_DIR, LOG_DIR,  # noqa: F401
@@ -81,7 +83,14 @@ class Scanner:
 
     def __init__(self, key, product_id, name, backend, also=""):
         self.key, self.name, self.backend, self.also = key, name, backend, also
-        self.hwid = scanner_models.hwid(product_id)
+        self.hwid = scanner_models.hwid(product_id) if product_id else ""
+        self.network = backend == scanner_models.NETWORK[2]   # not on USB
+        self.url = ""          # network: its eSCL address
+        self.device = ""       # network: what the scanner calls itself
+        self.host = ""         # network: the box that shares it
+        self.formats = ()      # network: the file types it sends
+        self.modes = ()        # network: its eSCL colour modes
+        self.problem = ""      # network: why it was not found (connect_network)
         self.tested = key in scanner_models.TESTED
         self.bed = (BED_W, BED_H)            # glass size, mm
         self.all_dpis = [75, 150, 300, 600, 1200]
@@ -105,7 +114,11 @@ class Scanner:
         return min((d for d in self.dpis if d >= dpi), default=self.dpis[-1])
 
 
-MODELS = {row[0]: Scanner(*row) for row in scanner_models.SCANNERS}
+NETWORK = scanner_models.NETWORK[0]   # key of the scanner in the network
+# the network scanner first: it is the first entry of the window's list
+MODELS = {NETWORK: Scanner(NETWORK, "", scanner_models.NETWORK[1],
+                           scanner_models.NETWORK[2])}
+MODELS.update((row[0], Scanner(*row)) for row in scanner_models.SCANNERS)
 DEFAULT_MODEL = MODELS["lide20"]
 
 
@@ -140,6 +153,11 @@ def _load_caps():
                 m.options = c["options"]
                 m.areas = {k: (float(v[0]), float(v[1]))
                            for k, v in c.get("areas", {}).items()}
+            if m and m.network:
+                m.url, m.device = str(c["url"]), str(c.get("device", ""))
+                m.host = str(c.get("host", ""))
+                m.formats = tuple(c.get("formats", ()))
+                m.modes = tuple(c.get("modes", ()))
         except (KeyError, TypeError, ValueError, IndexError):
             pass
 
@@ -216,6 +234,10 @@ def _save_caps(model):
     saved[model.key] = {"bed": list(model.glass or model.bed),
                         "dpis": model.all_dpis, "options": model.options,
                         "areas": {k: list(v) for k, v in model.areas.items()}}
+    if model.network:
+        saved[model.key].update(url=model.url, device=model.device,
+                                host=model.host, formats=list(model.formats),
+                                modes=list(model.modes))
     try:
         CAPS_FILE.write_text(json.dumps(saved, indent=1), encoding="utf-8")
     except OSError:
@@ -318,13 +340,77 @@ def pick_scanner(key="auto"):
         return ready[0]
     if found:
         raise ScanError(NO_DRIVER.format(name=found[0][0].name))
+    if connect_network(MODELS[NETWORK]):       # nothing on USB: the network
+        return MODELS[NETWORK]
     raise ScanError(NOT_FOUND)
+
+
+def connect_network(model, url=None) -> bool:
+    """Find the scanner in the network and ask it what it can do: glass
+    size, resolutions, file types. With `url` only that address is asked;
+    otherwise the address used last, then whatever announces itself in the
+    network (the first that answers). The answer is remembered
+    (sane/home/caps.json). False if no scanner answered."""
+    model.problem = ""         # why the last address tried gave nothing
+    if url:
+        places = [{"url": escl.normal_url(url)}]
+        # AirSane speaks plain HTTP: an address typed with https gets both
+        if places[0]["url"].startswith("https://"):
+            places.append({"url": "http://" + places[0]["url"][8:]})
+    else:
+        places = [{"url": model.url, "host": model.host}] if model.url else []
+    for found in (places, None):
+        if found is None:                      # nobody there: look around
+            if url:
+                break
+            found = escl.discover()
+            if any(f["url"] == model.url for f in found) and model.problem:
+                # the one just tried: it is announced, but did not answer
+                model.problem += (
+                    " It is still announced in the network, so the program "
+                    "that shares it (AirSane) has probably stopped on that "
+                    "box: restart it there.")
+            found = [f for f in found if f["url"] != model.url]
+        for place in found:
+            try:
+                caps = escl.capabilities(place["url"], timeout=8)
+            except escl.EsclError as e:
+                _log(f"network scanner: {e}")
+                # a scanner that announces itself but does not answer: say so
+                model.problem = str(e) + (
+                    f" It is still announced in the network"
+                    + (f" by {place['host']}" if place.get("host") else "")
+                    + ", so the program that shares it (AirSane) has "
+                    "probably stopped there: restart it on that box."
+                    if place.get("name") else "")
+                continue
+            model.problem = ""
+            model.url, model.device = place["url"], caps["name"]
+            model.host = place.get("host") or place.get("note") or ""
+            model.bed = model.glass = caps["bed"]
+            model.dpis = [d for d in caps["dpis"] if d <= DPIS[-1]]
+            model.formats = tuple(caps["formats"])
+            model.modes = tuple(caps["modes"])
+            # the one option the app asks about: black & white by the scanner
+            model.options = {"mode": {"kind": "list", "now": None, "flag": "",
+                                      "values": [k for k, v in
+                                                 escl.MODES.items()
+                                                 if v in model.modes]}}
+            model.areas, model.known = {}, True
+            _log(f"{model.name}: {model.device} at {model.url}, glass "
+                 f"{model.bed[0]} x {model.bed[1]} mm, {model.dpis} dpi, "
+                 f"sends {', '.join(model.formats)}")
+            _save_caps(model)
+            return True
+    return False
 
 
 def read_caps(model) -> bool:
     """Ask the driver for this scanner's glass size and resolutions, and
     remember them (sane/home/caps.json). The scanner must be connected.
     Returns False, leaving the defaults, if the driver's answer is unclear."""
+    if model.network:
+        return connect_network(model)
     if not driver_installed():
         return False
     out = _ask(model)
@@ -898,9 +984,11 @@ def scan(mode="Color", dpi=300, area=None, progress=None,
     scanimage finishes that in the background, the next scan waits for it
     (see parking()), and Python does not exit before it is done.
     wait_home=True returns only when the scanner is ready again."""
+    model = model or pick_scanner()
+    if model.network:          # no scanimage: the scanner is asked over HTTP
+        return _scan_network(model, mode, dpi, area, progress, cancel, extra)
     if not driver_installed():
         raise ScanError(f"Scanner driver not found:\n{SCANIMAGE}")
-    model = model or pick_scanner()
     try:                       # connected, but no WinUSB driver on this port?
         if dict(find_scanners()).get(model) is False:
             raise ScanError(NO_DRIVER.format(name=model.name))
@@ -1177,6 +1265,105 @@ def scan(mode="Color", dpi=300, area=None, progress=None,
                     _parking.append(run.thread)
         if not handed:
             cleanup()
+
+
+NO_NETWORK = (
+    "No scanner was found in the network.\n\n"
+    "The scanner must be switched on and shared by AirSane (or speak eSCL "
+    "itself), and this PC must be in the same network. Press Find to look "
+    "again or to type its address, for example 192.168.1.50:8090.")
+
+
+def _scan_network(model, mode, dpi, area, progress, cancel, extra):
+    """scan() for a scanner in the network (eSCL, AirSane). The scanner
+    sends the finished picture as a PNG file, or as a JPEG if it has no
+    PNG; it arrives in one go, so there is no live picture. Of the extra
+    settings only the drop-out colour (done here, from a colour scan) and
+    black & white by the scanner apply; the rest is left out."""
+    extra = dict(EXTRA_DEFAULT, **(extra or {}))
+    if not (model.url and model.known) and not connect_network(model):
+        raise ScanError(NO_NETWORK)
+    if dpi not in model.dpis:
+        raise ScanError(f"The {model.device or model.name} scans at "
+                        f"{', '.join(str(d) for d in model.dpis)} dpi, "
+                        f"not at {dpi}.")
+    sane_mode = MODES.get(mode, mode)
+    bw = sane_mode == "Lineart"
+    native_bw = bw and extra["native_bw"] and can(model, "native_bw")
+    channel = None             # drop-out colour: keep this channel
+    if extra["filter"] and sane_mode != "Color":
+        channel = "RGB".index(extra["filter"][0].upper())
+        sane_mode, native_bw = "Color", False
+    if sane_mode == "Lineart" and not native_bw:
+        sane_mode = "Gray"
+    to_gray = False            # a scanner without a gray mode: from colour
+    if sane_mode == "Gray" and model.modes \
+            and escl.MODES["Gray"] not in model.modes:
+        sane_mode, to_gray = "Color", True
+    bed_w, bed_h = model.bed
+    l, t, w, h = area or (0, 0) + model.bed
+    l, t = min(max(0.0, l), bed_w - 1), min(max(0.0, t), bed_h - 1)
+    w, h = min(w, bed_w - l), min(h, bed_h - t)
+    size = (w / 25.4 * dpi) * (h / 25.4 * dpi) * (
+        3 if sane_mode == "Color" else 1)
+    if size > MAX_SCAN_BYTES:
+        raise ScanError(
+            f"That scan would be {size / 1e6:.0f} MB of picture, more than "
+            f"this app handles ({MAX_SCAN_BYTES / 1e6:.0f} MB). Choose a "
+            "smaller area or a lower resolution.")
+    skipped = [k for k in ("depth", "source", "brightness", "contrast",
+                           "gamma") if extra[k] != EXTRA_DEFAULT[k]]
+    if skipped:
+        _log(f"not offered by a network scanner, left out: "
+             + ", ".join(skipped))
+    kind = "image/png" if "image/png" in model.formats or not model.formats \
+        else "image/jpeg"      # PNG: every pixel as the scanner read it
+    started, lead = time.time(), []
+    _log(f"scan start ({model.device or model.name} at {model.url}): "
+         f"{sane_mode} {dpi} dpi, {l:.1f},{t:.1f} {w:.1f}x{h:.1f} mm, {kind}")
+
+    def run():
+        return escl.scan(
+            model.url, sane_mode, dpi, (l, t, w, h), kind,
+            progress=(lambda part: progress(100.0 * part)) if progress
+            else None, cancel=cancel,
+            started=lambda: lead.append(time.time() - started))
+
+    try:
+        try:
+            data = run()
+        except escl.Unreachable:
+            # its address may have changed (DHCP): look for it once more
+            old, model.url = model.url, ""
+            if not connect_network(model):
+                model.url = old
+                raise
+            _log(f"network scanner moved from {old} to {model.url}")
+            data = run()
+        img = Image.open(io.BytesIO(data))
+        img.load()
+    except escl.Cancelled:
+        _log("scan stopped on request")
+        raise ScanCancelled("The scan was stopped.") from None
+    except (escl.EsclError, OSError, ValueError) as e:
+        _log(f"scan FAILED after {time.time() - started:.0f}s: {e}")
+        raise ScanError(str(e)) from e
+    took = time.time() - started
+    _remember_time(model, sane_mode, dpi, h, took, lead[0] if lead else took)
+    if img.mode not in ("RGB", "L", "1"):
+        img = img.convert("L" if sane_mode == "Gray" else "RGB")
+    if channel is not None and img.mode == "RGB":
+        img = img.getchannel(channel)
+    elif to_gray:
+        img = img.convert("L")
+    if bw and img.mode != "1":
+        cut = round(extra["threshold"] * 2.55) if extra["native_bw"] \
+            else BW_THRESHOLD
+        img = img.convert("L").point(lambda v: 255 if v >= cut else 0, "1")
+    _log(f"scan ok in {took:.0f}s (first data after "
+         f"{lead[0] if lead else took:.0f}s): {img.width}x{img.height} "
+         f"{img.mode}, {len(data) / 1e6:.1f} MB over the network")
+    return img
 
 
 def demo_scan(mode="Color", dpi=300, area=None, progress=None,
@@ -2212,8 +2399,14 @@ def main():
     ap.add_argument("--scanner", default="auto",
                     choices=["auto"] + list(MODELS),
                     help="which scanner (default: the one plugged in)")
+    ap.add_argument("--address", default="", metavar="HOST:PORT",
+                    help="the scanner in the network (AirSane, eSCL) at this "
+                         "address, e.g. 192.168.1.50:8090; without it "
+                         "--scanner airsane takes the one that announces "
+                         "itself")
     ap.add_argument("--find", action="store_true",
-                    help="show the supported scanners plugged in now")
+                    help="show the supported scanners plugged in now, and "
+                         "the scanners shared in the network")
     ap.add_argument("--dpi", type=int, default=300, choices=DPIS)
     ap.add_argument("--mode", default="color",
                     choices=["color", "gray", "lineart"])
@@ -2304,6 +2497,13 @@ def main():
                                    "no driver on this USB port yet"))
         if not found:
             print("No supported scanner is connected.")
+        shared = escl.discover()
+        for f in shared:
+            print(f"In the network: {f['name']}"
+                  + (f" on {f['host']}" if f["host"] else "")
+                  + f", {f['url']}")
+        if not shared:
+            print("No scanner announces itself in the network.")
         return
     if a.list:
         print(list_devices())
@@ -2343,8 +2543,16 @@ def main():
         ap.error("--frames does not go with --stitch")
     if a.stitch and a.pages < 2:
         ap.error("--stitch needs --pages 2 or more: one scan per part")
-    model = DEFAULT_MODEL if a.demo and a.scanner == "auto" \
-        else pick_scanner(a.scanner)
+    if a.address and a.scanner not in ("auto", NETWORK):
+        ap.error(f"--address goes with --scanner {NETWORK}")
+    if a.address and not a.demo:
+        model = MODELS[NETWORK]
+        if not connect_network(model, a.address):
+            raise ScanError(f"No scanner answered at "
+                            f"{escl.normal_url(a.address)}.")
+    else:
+        model = DEFAULT_MODEL if a.demo and a.scanner == "auto" \
+            else pick_scanner(a.scanner)
     if a.demo:
         model.options = DEMO_OPTIONS
     if a.depth == 16 and (a.split or a.autocrop or a.straighten or a.stitch

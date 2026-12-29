@@ -58,6 +58,10 @@ and N1220U) use the same drivers and are in the scanner list, untried.
   (sRGB or your own .icc file) in the saved files
 - A Find button that picks the connected scanner, and an Install driver
   button that puts WinUSB on it
+- A scanner in the network, the first entry of the scanner list: one shared
+  by [AirSane](https://github.com/SimulPiscator/AirSane) on a NAS or a
+  Raspberry Pi (or any eSCL / AirScan scanner) is found by itself and needs
+  no driver on the PC. Tried with AirSane on a NAS sharing a LiDE 70
 
 ## Getting started
 

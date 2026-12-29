@@ -13,7 +13,7 @@ import threading
 import time
 import tkinter as tk
 from pathlib import Path
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 
 from PIL import Image, ImageEnhance, ImageOps, ImageTk
 
@@ -280,7 +280,7 @@ class ScannerApp:
         root.bind("<Delete>", self._on_delete_key)
         if demo:
             self.status.set("Demo mode: scans are simulated.")
-        elif not cs.driver_installed():
+        elif not cs.driver_installed() and not self.model.network:
             self.status.set("Scanner driver is not installed yet.")
         else:                      # pick the scanner that is plugged in
             root.after(300, lambda: self.find_scanner(quiet=True))
@@ -363,7 +363,12 @@ class ScannerApp:
                 ("Cut page into its pictures (photo strip)",
                  self.cut_frames_page),
                 (None, None),
-                ("Scanner options...", self.scanner_options)):
+                ("Scanner options...", self.scanner_options),
+                (None, None),
+                ("Turn off NI mDNS Responder (so Windows finds network "
+                 "scanners)", lambda: self.ni_mdns(False)),
+                ("Turn NI mDNS Responder back on",
+                 lambda: self.ni_mdns(True))):
             if label:
                 m.add_command(label=label, command=cmd)
             else:
@@ -621,7 +626,8 @@ class ScannerApp:
             return row
 
         ttk.Label(side, text="CanoScan", style="Title.TLabel").pack(anchor="w")
-        # which scanner: pick it from the list, or let Find look on USB
+        # which scanner: pick it from the list (the one in the network comes
+        # first), or let Find look on USB and then in the network
         pick = frame(side)
         pick.pack(fill="x", pady=(4, 2))
         self.scanner_v = tk.StringVar(value=self.model.name)
@@ -1734,7 +1740,8 @@ class ScannerApp:
         """Ask the driver what a scanner can do (glass, dpi, options), once:
         the answer is kept. then() runs afterwards."""
         if (model.known and model.options is not None and not then) \
-                or self.demo or not cs.driver_installed():
+                or self.demo \
+                or not (model.network or cs.driver_installed()):
             return
 
         def done(ok):
@@ -1756,6 +1763,9 @@ class ScannerApp:
         model = next(m for m in cs.MODELS.values()
                      if m.name == self.scanner_v.get())
         self.set_model(model)
+        if model.network:              # no USB, no driver: look for it
+            self._find_network()
+            return
         note = "" if model.tested else "  Not tried on a real one yet."
         self.status.set(f"Scanner set to {model.name}.{note}")
         try:
@@ -1764,11 +1774,66 @@ class ScannerApp:
         except OSError:
             pass
 
+    def _find_network(self, quiet=False, url=None, usb_too=False):
+        """Look in the network for a shared scanner (AirSane, eSCL), ask it
+        what it can do and switch to it. Not found: offer to type its
+        address, unless `quiet`. usb_too: the search came from Find with
+        nothing on USB either, and the messages say so."""
+        model = cs.MODELS[cs.NETWORK]
+        title = "Find scanner"
+        if self.demo:
+            self.set_model(model)
+            return
+
+        def done(ok):
+            if ok:
+                self._apply_source(model)
+                self.set_model(model)
+                self.status.set(
+                    f"Found the {model.device} in the network"
+                    + (f" (on {model.host})" if model.host else "")
+                    + f": {_fmt(model.bed[0])} x {_fmt(model.bed[1])} mm "
+                    f"glass, up to {model.dpis[-1]} dpi.")
+                return
+            self.status.set(
+                f"No scanner answered at {cs.escl.normal_url(url)}." if url
+                else "No supported scanner found on USB or in the network."
+                if usb_too else "No scanner found in the network.")
+            if quiet:
+                return
+            if model.problem:          # one was there, but did not answer
+                why = model.problem
+            elif url:
+                why = "No scanner answered at that address."
+            else:
+                why = ("No supported scanner is connected to this PC, and "
+                       "none " if usb_too else "No scanner ") \
+                    + "announces itself in the network."
+            typed = simpledialog.askstring(
+                title, why + "\n\nA scanner shared by AirSane must be "
+                "switched on and in the same network as this PC. If it is, "
+                "type its address here (for example 192.168.1.50:8090), or "
+                "press Cancel.",
+                initialvalue=(url or model.url or "").replace(
+                    "http://", "").replace("/eSCL", ""), parent=self.root)
+            if typed and typed.strip():
+                self._find_network(url=typed.strip())
+
+        self._work("Looking for a scanner in the network..." if not url else
+                   "Asking the scanner what it can do...",
+                   lambda progress: cs.connect_network(model, url), done,
+                   failed="Could not look for scanners in the network")
+
     def find_scanner(self, quiet=False):
-        """Look on USB for a supported scanner and switch to it."""
+        """Look on USB for a supported scanner and switch to it; with none
+        there, look in the network. A network scanner that was chosen by
+        hand stays chosen: Find then looks for that one."""
         if self.busy:
             return
         title = "Find scanner"
+        if self.model.network:
+            self._find_network(quiet)
+            return
         try:
             found = cs.find_scanners()
         except OSError as e:
@@ -1777,12 +1842,7 @@ class ScannerApp:
                 messagebox.showerror(title, str(e))
             return
         if not found:
-            self.status.set("No supported scanner found on USB.")
-            if not quiet:
-                messagebox.showinfo(
-                    title, "No supported scanner is connected.\n\nPlug the "
-                    "scanner into a port on the motherboard (back of the "
-                    "PC), wait a few seconds and press Find again.")
+            self._find_network(quiet, usb_too=True)
             return
         ready = [m for m, ok in found if ok]
         models = [m for m, _ok in found]
@@ -1862,6 +1922,50 @@ class ScannerApp:
         self._work("Installing the scanner driver - answer the Windows "
                    "permission prompt...", lambda progress: wu.install_elevated(),
                    done, failed="Driver install failed")
+
+    def ni_mdns(self, on):
+        """Turn the NI mDNS Responder service off or back on (ni_mdns.py).
+        While it runs, Windows itself finds no scanner in the network."""
+        import ni_mdns as ni
+        title = ni.NAME
+        st = ni.state()
+        if not st["installed"]:
+            messagebox.showinfo(
+                title, f"{ni.NAME} is not installed on this PC. Nothing to do.")
+            return
+        if (st["running"] and not st["disabled"]) if on else ni.is_off(st):
+            messagebox.showinfo(
+                title, f"{ni.NAME} is already "
+                f"{'running' if on else 'turned off'}. Nothing to do.")
+            return
+        if on:
+            text = (f"This starts the {ni.NAME} service of the National "
+                    "Instruments software again, and with Windows from now "
+                    "on.\n\nWhile it runs, Windows finds no scanners or "
+                    "printers in the network (Add device).")
+        else:
+            text = (f"The {ni.NAME} service of the National Instruments "
+                    "software keeps Windows from finding scanners and "
+                    "printers in the network (Add device). This stops it "
+                    "and keeps it from starting with Windows.\n\nNational "
+                    "Instruments programs may then not find instruments in "
+                    "the network. Tools has the item to turn it back on.")
+        if not messagebox.askyesno(
+                title, text + "\n\nWindows will ask for administrator "
+                "permission.\n\nGo on?"):
+            return
+
+        def done(res):
+            cs._log(f"ni mdns {'on' if on else 'off'}: {res}")
+            self.status.set(res["message"].split(". ")[0].rstrip(".") + ".")
+            if res.get("ok") or res.get("cancelled"):
+                messagebox.showinfo(title, res["message"])
+            else:
+                messagebox.showerror(title, res["message"])
+
+        self._work(f"{ni.NAME} - answer the Windows permission prompt...",
+                   lambda progress: ni.set_enabled(on), done,
+                   failed=f"{ni.NAME} could not be changed")
 
     def _work(self, message, job, done, failed="Scan failed", timed=False,
               eta=None):

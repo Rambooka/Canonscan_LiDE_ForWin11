@@ -35,9 +35,11 @@ There is no kernel driver. The stack is:
 | `repair.py` | Repairs on the **Repair** and **Clean** tabs: colour cast, white point, dust and scratches, removing an object, red eyes, print dots, noise, paper whitening, punch holes, blank-page check (`--fix-colour`, `--dust`) |
 | `stitch.py` | Joins overlapping scans of a large original into one picture (the **Stitch pages into one** button, `--stitch`) |
 | `book.py` | Book mode (finds the binding of an open book and cuts the scan into two pages; the **Book** box, `--book`) and ID card mode (both sides of a card on one page; **One click > ID card**, `--id-card`) |
-| `scanner_models.py` | The list of supported scanners: USB id, name, SANE backend |
+| `scanner_models.py` | The list of supported scanners: USB id, name, SANE backend; and the network scanner, the list's first entry |
+| `escl.py` | Scanners in the network (AirSane, eSCL): finding them by mDNS, what they can do, scanning over HTTP. Python's own modules only |
 | `scan_extras.py` | Read text (Windows' own OCR), searchable PDFs, copy to the clipboard, new e-mail with the pages attached, open a page in another program |
 | `winusb_setup.py` | Installs Windows' WinUSB driver on the connected scanners (the window's **Install driver** button) |
+| `ni_mdns.py` | Turns the "NI mDNS Responder" service of National Instruments software off and on again (the last two items of the **Tools** menu) |
 | `sane/bin/` | `scanimage.exe`, `cygwin1.dll`, the C++ runtime DLLs the `genesys` backend needs, and Cygwin's `kill.exe` (the Stop button) |
 | `sane/etc/sane.d/` | SANE config (`dll.conf` and one `.conf` per backend) |
 | `sane/home/` | `HOME` for `scanimage` (plustek's files), the window's `settings.json`, `caps.json` (what each scanner's driver reported: glass, resolutions, options) and `timings.json` (how long scans took, for the time-left display) |
@@ -47,6 +49,7 @@ There is no kernel driver. The stack is:
 | `Log/selftest/` | Thumbnails written by `tests/scan_all_dpi.py` |
 | `tests/scan_all_dpi.py` | Scans the whole glass at every dpi through `scan()` and prints a summary |
 | `tests/driver_options_test.py` | The scanner options and the 16-bit / colour-profile files, against `tests/fake_scanimage.py`, a stand-in for `scanimage`; no scanner needed |
+| `tests/escl_test.py` | The network scanner, against a stand-in for AirSane in the same process; no scanner and no network needed |
 | `tests/book_test.py` | Book mode and ID card mode on drawn spreads and cards; no scanner needed |
 | `tests/split_test.py` | "Split into separate items" on drawn scans, above all pale items on the white lid; no scanner needed |
 | `tests/frames_test.py` | "Photo strip" on drawn strips and sheets: one print cut into the pictures on it; no scanner needed |
@@ -119,6 +122,73 @@ not built yet, add that to `BACKENDS` in `build.sh` and rebuild.
 Each scanner needs the WinUSB driver once per USB port (the **Install
 driver** button does every connected supported scanner in one go).
 
+### A scanner in the network (AirSane)
+
+The first entry of the drop-down, **Network scanner (AirSane)**, is a
+scanner that is not on this PC at all: a USB scanner shared by
+[AirSane](https://github.com/SimulPiscator/AirSane) on a NAS or a Raspberry
+Pi, or any scanner that speaks eSCL ("AirScan") itself. It needs no WinUSB
+driver and no `scanimage`: `escl.py` talks to it over HTTP.
+
+- **Finding it.** Choosing the entry, or **Find** with nothing on USB, sends
+  an mDNS question for `_uscan._tcp` on every network of the PC and takes
+  the first scanner that answers (`escl.discover()`, 2.5 s). If none
+  answers, the window asks for the address (`192.168.1.50:8090`; `/eSCL` is
+  added). The address and what the scanner said it can do are kept in
+  `caps.json` under `airsane`, and that address is tried first next time. A
+  scan that finds nobody at the address looks around once more (the box may
+  have a new address from DHCP).
+- **What it can do** comes from its `ScannerCapabilities` file
+  (`cs.connect_network()`): glass size, resolutions, colour modes, file
+  types. A glass only; a sheet feeder is not supported.
+- **A scan** (`cs._scan_network()`, called by `scan()` for a model with
+  `network` set) posts a job, fetches `NextDocument` and deletes the job.
+  The picture is asked for as PNG, so every pixel is as the scanner read it;
+  as JPEG only if the scanner has no PNG. Progress is read from the PNG as
+  it arrives (`escl._PngRows` counts its rows). There is no live picture on
+  the glass, and nothing shows before the first data: a driver that spools
+  (the LiDE 70's) sends the picture in one go at the end.
+- **Stop** deletes the job, on which AirSane cancels the scan and parks the
+  bar; nothing is ended by force.
+- **Scanner options**: black & white by the scanner if it has a
+  `BlackAndWhite1` mode, and the drop-out colour (done by the app from a
+  colour scan). Depth, brightness, contrast, gamma and film are not offered.
+- **Not supported**: `_uscans._tcp` (eSCL over HTTPS) is not looked for;
+  an `https://` address can be typed and must have a certificate Windows
+  trusts. Several network scanners: the first to answer wins, another one
+  only by typing its address.
+- **State: tested and working with one real AirSane** (0.4.9 on a NAS
+  sharing a LiDE 70, December 2026), as PNG throughout.
+  - From the window, by the owner (29 December 2026): the scanner was found,
+    **Preview** (75 dpi colour, whole glass, 14 s) and **Scan** (300 dpi
+    colour, a dragged area of 203.9 x 232.4 mm, 103 s) both worked, and
+    Split with Straighten made two pages of the two photo strips on the
+    glass.
+  - From the command line: finding it, 75 dpi colour, 300 dpi colour A4
+    (85 s) and 150 dpi gray A4 (18 s).
+  - Still tried only against the stand-in of `tests/escl_test.py`: JPEG,
+    Stop and B&W.
+- **AirSane that dies at the first scan** ("Remote end closed connection",
+  then nothing on its port until it is restarted): seen on that NAS, whose
+  system uses musl. AirSane scans in a thread, musl gives a thread 128 KB of
+  stack, and the canon_lide70 driver puts a 256 KB buffer on it. It is the
+  NAS's fault, not the app's; there the cure was a 2 MB thread stack size in
+  the `PT_GNU_STACK` header of `airsaned` (link with
+  `-Wl,-z,stack-size=2097152`). The same scanner worked all along through
+  `scanimage` on the NAS, which scans on the main thread.
+- **Windows itself does not find the scanner** (Settings > Printers &
+  scanners > Add device shows nothing, the NAS's `.local` name does not resolve)
+  although the app does: seen on this PC with the "NI mDNS Responder"
+  service of National Instruments software (`nimDNSResponder`). It takes
+  UDP 5353 on the PC's network address, and Windows' own mDNS then gets no
+  answers. The app is not affected: `escl.discover()` asks from a port of
+  its own. **Tools > Turn off NI mDNS Responder** stops the service and
+  sets it to Disabled, **Turn NI mDNS Responder back on** sets it to
+  Automatic and starts it (`ni_mdns.py`, PowerShell through the Windows
+  permission prompt; `python ni_mdns.py` shows the state). With the service
+  off, Windows found and added the scanner at once (29 December 2026).
+  Turning it back on from the menu has not been tried.
+
 ## Running
 
 ```powershell
@@ -127,10 +197,12 @@ driver** button does every connected supported scanner in one go).
 .\build_exe.bat                    # pack it all into dist\CanoScan.exe (see "The packaged app")
 python canoscan.py                 # GUI
 python canoscan.py --demo          # GUI with a simulated scanner (no hardware)
-python canoscan.py --find          # supported scanners plugged in now, and whether they have a driver
+python canoscan.py --find          # supported scanners plugged in now, whether they have a driver, and scanners shared in the network
 python canoscan.py --list          # list scanners SANE can see
 python canoscan.py --about         # what this copy is made of, and whether each part works (also the AI model)
 python canoscan.py --scanner lide70 --out scan.png   # name the scanner (default: the one plugged in)
+python canoscan.py --scanner airsane --out scan.png  # the scanner shared in the network (AirSane)
+python canoscan.py --address 192.168.1.50:8090 --out scan.png   # the same, at this address
 python canoscan.py --out scan.pdf --dpi 300 --mode color --area 0,0,210,297
 python canoscan.py --out photos.png --split --straighten   # one file per item on the glass, levelled
 python canoscan.py --out strip.jpg --split --straighten --frames   # a photo-booth strip: one file per picture on it
@@ -167,7 +239,10 @@ Tkinter ships with Python.
   `scanner_models.py`: name, USB id, SANE backend, glass size, resolutions,
   and the driver messages that mean the scanner was lost. `scan(..., model=)`
   takes one; with `None` it uses the scanner that is plugged in
-  (`pick_scanner()`). The window keeps the chosen one in `self.model`.
+  (`pick_scanner()`), or with nothing on USB the one in the network. The
+  window keeps the chosen one in `self.model`. `MODELS["airsane"]` is the
+  network scanner (`model.network`): it has no USB id and no SANE backend,
+  so code that runs `scanimage` or asks Windows must leave it out.
 - **Finding scanners asks Windows, not SANE** (`find_scanners()`, through
   `winusb_setup.scanners()`): it is instant and also sees a scanner that has
   no WinUSB driver yet, which SANE cannot.
